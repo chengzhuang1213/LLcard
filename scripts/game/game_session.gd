@@ -17,11 +17,15 @@ var winner := -2
 var log: Array[String] = []
 var draw_events: Array[Dictionary] = []
 var rng := RandomNumberGenerator.new()
+var auto_side := -1
+var auto_phase := ""
 
 func setup(player_hero_id: String, ai_hero_id: String, player_card_ids: Array[String], seed_value: int = 0) -> void:
 	assert(CardCatalog.validate_selection(player_card_ids, player_hero_id).is_empty())
 	rng.seed = seed_value if seed_value != 0 else Time.get_ticks_usec()
 	draw_events.clear()
+	auto_side = -1
+	auto_phase = ""
 	sides = [
 		_make_side(HeroCatalog.get_hero(player_hero_id), player_card_ids),
 		_make_side(HeroCatalog.get_hero(ai_hero_id), _make_ai_deck(ai_hero_id)),
@@ -89,10 +93,14 @@ func _ai_mulligan() -> void:
 	_mulligan(AI, replace)
 
 func _mulligan(side_index: int, indices: Array[int]) -> void:
-	indices.sort()
-	indices.reverse()
-	var returned: Array[Dictionary] = []
+	var unique_indices: Array[int] = []
 	for index: int in indices:
+		if not unique_indices.has(index):
+			unique_indices.append(index)
+	unique_indices.sort()
+	unique_indices.reverse()
+	var returned: Array[Dictionary] = []
+	for index: int in unique_indices:
 		if index >= 0 and index < sides[side_index].hand.size():
 			returned.append(sides[side_index].hand.pop_at(index))
 	for card: Dictionary in returned:
@@ -121,6 +129,8 @@ func _start_turn(side_index: int) -> void:
 	for unit: Dictionary in side.board:
 		unit.can_attack = true
 	_draw_card(side_index)
+	if is_game_over():
+		return
 	log.append("%s的回合开始（%d/%d费用）。" % [side.hero.name, side.mana, side.mana_max])
 
 func _draw_card(side_index: int, apply_fatigue: bool = true) -> void:
@@ -139,7 +149,7 @@ func _draw_card(side_index: int, apply_fatigue: bool = true) -> void:
 	side.hand.append(card)
 	draw_events.append({"side": side_index, "hero_id": String(side.hero.id)})
 
-func play_minion(side_index: int, hand_index: int) -> bool:
+func play_minion(side_index: int, hand_index: int, board_index: int = -1) -> bool:
 	if not _can_act(side_index) or hand_index < 0 or hand_index >= sides[side_index].hand.size():
 		return false
 	var side := sides[side_index]
@@ -150,10 +160,13 @@ func play_minion(side_index: int, hand_index: int) -> bool:
 		return false
 	if int(card.cost) > int(side.mana):
 		return false
+	var placement_index: int = side.board.size() if board_index == -1 else board_index
+	if placement_index < 0 or placement_index > side.board.size():
+		return false
 	side.mana -= int(card.cost)
 	side.hand.remove_at(hand_index)
 	var has_charge := Array(card.get("keywords", [])).has("charge")
-	side.board.append({
+	var summoned_unit := {
 		"id": card.id,
 		"name": card.name,
 		"cost": card.cost,
@@ -164,14 +177,15 @@ func play_minion(side_index: int, hand_index: int) -> bool:
 		"trigger": card.get("trigger", ""),
 		"trigger_amount": card.get("trigger_amount", card.get("amount", 0)),
 		"text": card.get("text", ""),
-	})
-	var summoned: Dictionary = side.board[side.board.size() - 1]
+	}
+	side.board.insert(placement_index, summoned_unit)
+	var summoned: Dictionary = side.board[placement_index]
 	if int(side.summon_buff_attack) > 0 or int(side.summon_buff_health) > 0:
 		summoned.attack += int(side.summon_buff_attack)
 		summoned.health += int(side.summon_buff_health)
 		summoned.max_health += int(side.summon_buff_health)
 	log.append("%s召唤%s（%d/%d）。" % [side.hero.name, card.name, card.attack, card.health])
-	_resolve_vanguard(side_index, side.board.size() - 1, card)
+	_resolve_vanguard(side_index, placement_index, card)
 	_check_hero_deaths()
 	return true
 
@@ -205,15 +219,53 @@ func _resolve_vanguard(side_index: int, summoned_index: int, card: Dictionary) -
 				log.append("%s随机丢弃了%s。" % [sides[side_index].hero.name, discarded.name])
 
 func can_play_card(side_index: int, hand_index: int) -> bool:
+	return bool(card_playability(side_index, hand_index).playable)
+
+func card_playability(side_index: int, hand_index: int) -> Dictionary:
 	if not _can_act(side_index) or hand_index < 0 or hand_index >= sides[side_index].hand.size():
-		return false
+		return {"playable": false, "reason": "现在不能操作这张牌"}
 	var side := sides[side_index]
 	var card: Dictionary = side.hand[hand_index]
 	if int(card.cost) > int(side.mana):
-		return false
+		return {"playable": false, "reason": "费用不足"}
 	if card.type == "minion":
-		return side.board.size() < MAX_BOARD
-	return int(card.crystal_cost) <= int(side.crystals)
+		if side.board.size() >= MAX_BOARD:
+			return {"playable": false, "reason": "战场已满"}
+		return {"playable": true, "reason": ""}
+	if int(card.crystal_cost) > int(side.crystals):
+		return {"playable": false, "reason": "水晶不足"}
+	match String(card.target):
+		"friendly_minion":
+			if side.board.is_empty():
+				return {"playable": false, "reason": "没有可选的友方随从"}
+		"any_minion":
+			if sides[PLAYER].board.is_empty() and sides[AI].board.is_empty():
+				return {"playable": false, "reason": "场上没有可选随从"}
+	return {"playable": true, "reason": ""}
+
+func hero_power_playability(side_index: int) -> Dictionary:
+	if not _can_act(side_index):
+		return {"playable": false, "reason": "现在不是该角色的回合"}
+	var side := sides[side_index]
+	if bool(side.power_used):
+		return {"playable": false, "reason": "本回合已经使用过英雄技能"}
+	if int(side.mana) < 1:
+		return {"playable": false, "reason": "费用不足"}
+	match String(side.hero.id):
+		"eli":
+			if side.board.is_empty():
+				return {"playable": false, "reason": "没有可强化的友方随从"}
+		"yoshiko":
+			if sides[PLAYER].board.is_empty() and sides[AI].board.is_empty():
+				return {"playable": false, "reason": "场上没有可选择的随从"}
+		"kotori":
+			var has_damaged_target := int(side.health) < MAX_HEALTH
+			for unit: Dictionary in side.board:
+				if int(unit.health) < int(unit.max_health):
+					has_damaged_target = true
+			if not has_damaged_target:
+				return {"playable": false, "reason": "没有需要治疗的友方角色"}
+	return {"playable": true, "reason": ""}
 
 func play_spell(side_index: int, hand_index: int, target_side: int = -1, target_index: int = -1) -> bool:
 	if not can_play_card(side_index, hand_index):
@@ -336,11 +388,9 @@ func attack(side_index: int, attacker_index: int, target_side: int, target_index
 	return true
 
 func use_hero_power(side_index: int, target_side: int, target_index: int = -1) -> bool:
-	if not _can_act(side_index):
+	if not bool(hero_power_playability(side_index).playable):
 		return false
 	var side := sides[side_index]
-	if bool(side.power_used) or int(side.mana) < 1:
-		return false
 	var hero_id: String = side.hero.id
 	if hero_id == "eli":
 		if target_side != side_index or target_index < 0 or target_index >= side.board.size():
@@ -479,44 +529,97 @@ func auto_play_current_side() -> void:
 	if phase != "battle" or is_game_over():
 		return
 	var side_index := current_side
-	_auto_use_power(side_index)
-	_auto_play_spells(side_index)
-	while sides[side_index].board.size() < MAX_BOARD and not is_game_over():
-		var best_index := -1
-		var best_cost := -1
-		for index in sides[side_index].hand.size():
-			var card: Dictionary = sides[side_index].hand[index]
-			var cost := int(card.cost)
-			if card.type == "minion" and cost <= int(sides[side_index].mana) and cost > best_cost:
-				best_cost = cost
-				best_index = index
-		if best_index == -1:
+	begin_auto_turn(side_index)
+	while current_side == side_index and not is_game_over():
+		var result := auto_play_next_action()
+		if not bool(result.get("performed", false)):
 			break
-		if not play_minion(side_index, best_index):
-			break
-	_auto_use_power(side_index)
-	_auto_play_spells(side_index)
-	var opponent := 1 - side_index
-	var attacker_index := _next_ready_attacker(side_index)
-	while attacker_index != -1 and not is_game_over():
-		var target_index := _best_trade_target(side_index, attacker_index, opponent)
-		attack(side_index, attacker_index, opponent, target_index)
-		attacker_index = _next_ready_attacker(side_index)
-	if not is_game_over():
-		end_turn(side_index)
+
+func begin_auto_turn(side_index: int) -> void:
+	auto_side = side_index
+	auto_phase = "opening_power"
+
+func auto_play_next_action() -> Dictionary:
+	if phase != "battle" or is_game_over() or auto_side != current_side:
+		return {"performed": false}
+	while true:
+		var log_before := log.size()
+		match auto_phase:
+			"opening_power":
+				auto_phase = "opening_spells"
+				if _auto_use_power(auto_side):
+					return _auto_action_result("power", log_before)
+			"opening_spells":
+				if _auto_play_one_spell(auto_side):
+					return _auto_action_result("spell", log_before)
+				auto_phase = "minions"
+			"minions":
+				var best_index := -1
+				var best_cost := -1
+				if sides[auto_side].board.size() < MAX_BOARD:
+					for index in sides[auto_side].hand.size():
+						var card: Dictionary = sides[auto_side].hand[index]
+						var cost := int(card.cost)
+						if card.type == "minion" and cost <= int(sides[auto_side].mana) and cost > best_cost:
+							best_cost = cost
+							best_index = index
+				if best_index >= 0 and play_minion(auto_side, best_index):
+					return _auto_action_result("summon", log_before)
+				auto_phase = "second_power"
+			"second_power":
+				auto_phase = "second_spells"
+				if _auto_use_power(auto_side):
+					return _auto_action_result("power", log_before)
+			"second_spells":
+				if _auto_play_one_spell(auto_side):
+					return _auto_action_result("spell", log_before)
+				auto_phase = "attacks"
+			"attacks":
+				var attacker_index := _next_ready_attacker(auto_side)
+				if attacker_index >= 0:
+					var opponent := 1 - auto_side
+					var target_index := _best_trade_target(auto_side, attacker_index, opponent)
+					if attack(auto_side, attacker_index, opponent, target_index):
+						var attack_action := _auto_action_result("attack", log_before)
+						attack_action.attacker_side = auto_side
+						attack_action.attacker_index = attacker_index
+						attack_action.target_side = opponent
+						attack_action.target_index = target_index
+						return attack_action
+				auto_phase = "end"
+			"end":
+				var ending_side := auto_side
+				auto_side = -1
+				auto_phase = ""
+				if end_turn(ending_side):
+					return _auto_action_result("end_turn", log_before)
+				return {"performed": false}
+			_:
+				return {"performed": false}
+	return {"performed": false}
+
+func _auto_action_result(action_type: String, log_before: int) -> Dictionary:
+	var entries: Array[String] = []
+	for index in range(log_before, log.size()):
+		entries.append(log[index])
+	var text := "；".join(entries)
+	if action_type == "end_turn":
+		text = "对方结束回合。%s" % text
+	return {"performed": true, "type": action_type, "text": text, "logs": entries}
+
+func _auto_play_one_spell(side_index: int) -> bool:
+	for index in sides[side_index].hand.size():
+		var card: Dictionary = sides[side_index].hand[index]
+		if card.type != "spell" or not can_play_card(side_index, index):
+			continue
+		var target := _auto_spell_target(side_index, card)
+		if bool(target.valid) and play_spell(side_index, index, int(target.side), int(target.index)):
+			return true
+	return false
 
 func _auto_play_spells(side_index: int) -> void:
-	var played := true
-	while played and not is_game_over():
-		played = false
-		for index in sides[side_index].hand.size():
-			var card: Dictionary = sides[side_index].hand[index]
-			if card.type != "spell" or not can_play_card(side_index, index):
-				continue
-			var target := _auto_spell_target(side_index, card)
-			if bool(target.valid) and play_spell(side_index, index, int(target.side), int(target.index)):
-				played = true
-				break
+	while _auto_play_one_spell(side_index) and not is_game_over():
+		pass
 
 func _auto_spell_target(side_index: int, card: Dictionary) -> Dictionary:
 	var opponent := 1 - side_index
@@ -597,10 +700,10 @@ func _auto_spell_target(side_index: int, card: Dictionary) -> Dictionary:
 			return {"valid": lethal or expendable, "side": side_index, "index": target_index}
 	return {"valid": false, "side": -1, "index": -1}
 
-func _auto_use_power(side_index: int) -> void:
+func _auto_use_power(side_index: int) -> bool:
 	var side := sides[side_index]
 	if int(side.mana) < 1 or bool(side.power_used):
-		return
+		return false
 	match String(side.hero.id):
 		"eli":
 			if not side.board.is_empty():
@@ -608,7 +711,7 @@ func _auto_use_power(side_index: int) -> void:
 				for index in side.board.size():
 					if int(side.board[index].attack) > int(side.board[target].attack):
 						target = index
-				use_hero_power(side_index, side_index, target)
+				return use_hero_power(side_index, side_index, target)
 		"yoshiko":
 			var opponent := 1 - side_index
 			if int(side.health) > 1 and not sides[opponent].board.is_empty():
@@ -616,7 +719,7 @@ func _auto_use_power(side_index: int) -> void:
 				for index in sides[opponent].board.size():
 					if int(sides[opponent].board[index].health) < int(sides[opponent].board[target].health):
 						target = index
-				use_hero_power(side_index, opponent, target)
+				return use_hero_power(side_index, opponent, target)
 		"kotori":
 			var target := -2
 			var missing := MAX_HEALTH - int(side.health)
@@ -628,7 +731,8 @@ func _auto_use_power(side_index: int) -> void:
 					missing = unit_missing
 					target = index
 			if target >= -1:
-				use_hero_power(side_index, side_index, target)
+				return use_hero_power(side_index, side_index, target)
+	return false
 
 func _next_ready_attacker(side_index: int) -> int:
 	for index in sides[side_index].board.size():

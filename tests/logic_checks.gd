@@ -10,7 +10,14 @@ func _init() -> void:
 	_check_death_count()
 	_check_spell_cards()
 	_check_draw_events()
+	_check_mulligan_duplicate_indices()
 	_check_mana_cap()
+	_check_playability_guards()
+	_check_fatigue_death_log()
+	_check_core_limits_and_draw()
+	_check_minion_placement()
+	_check_combat_resolution()
+	_check_staged_ai_turn()
 	_check_full_simulation()
 	_check_all_class_simulations()
 	if failures.is_empty():
@@ -66,6 +73,22 @@ func _check_draw_events() -> void:
 	_expect(game.draw_events.size() == events_before_turn + 1, "首个回合开始时应新增1个抽牌表现事件")
 	var event: Dictionary = game.draw_events.back()
 	_expect(int(event.side) == game.first_side, "抽牌表现事件应记录实际抽牌方")
+
+func _check_mulligan_duplicate_indices() -> void:
+	var ids: Array[String] = []
+	for index in 10:
+		ids.append(CardCatalog.MINION_CARDS[index].id)
+	var game := GameSession.new()
+	game.setup("eli", "yoshiko", ids, 42)
+	var original_kept_ids: Array[String] = []
+	for index in range(1, game.sides[GameSession.PLAYER].hand.size()):
+		original_kept_ids.append(String(game.sides[GameSession.PLAYER].hand[index].id))
+	game._mulligan(GameSession.PLAYER, [0, 0])
+	var kept_count := 0
+	for card: Dictionary in game.sides[GameSession.PLAYER].hand:
+		if original_kept_ids.has(String(card.id)):
+			kept_count += 1
+	_expect(kept_count == 3, "重复的换牌索引只能更换一张牌，不能误换相邻手牌")
 
 func _check_class_cards() -> void:
 	var ids: Array[String] = []
@@ -235,6 +258,143 @@ func _check_mana_cap() -> void:
 	game.sides[GameSession.PLAYER].mana_max = 7
 	game._start_turn(GameSession.PLAYER)
 	_expect(game.sides[GameSession.PLAYER].mana_max == 7 and game.sides[GameSession.PLAYER].mana == 7, "费用必须在7点封顶并回满")
+
+func _check_playability_guards() -> void:
+	var game := _make_session()
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.mana = 7
+	side.crystals = 3
+	side.board.clear()
+	game.sides[GameSession.AI].board.clear()
+	side.hand = [CardCatalog.get_card("strict_training")]
+	var no_friendly_target := game.card_playability(GameSession.PLAYER, 0)
+	_expect(not bool(no_friendly_target.playable) and String(no_friendly_target.reason) == "没有可选的友方随从", "没有友方随从时不能把单体强化显示为可用")
+	side.hand = [CardCatalog.get_card("precise_beat")]
+	var no_minion_target := game.card_playability(GameSession.PLAYER, 0)
+	_expect(not bool(no_minion_target.playable) and String(no_minion_target.reason) == "场上没有可选随从", "双方空场时不能把单体随从法术显示为可用")
+	_expect(not bool(game.hero_power_playability(GameSession.PLAYER).playable), "绘里没有友方随从时英雄技能必须不可用")
+	var kotori_game := _make_session_for("kotori", "eli")
+	kotori_game.phase = "battle"
+	kotori_game.current_side = GameSession.PLAYER
+	kotori_game.sides[GameSession.PLAYER].mana = 1
+	kotori_game.sides[GameSession.PLAYER].board.clear()
+	kotori_game.sides[GameSession.PLAYER].health = GameSession.MAX_HEALTH
+	_expect(not bool(kotori_game.hero_power_playability(GameSession.PLAYER).playable), "小鸟没有受伤目标时英雄技能必须不可用")
+	kotori_game.sides[GameSession.PLAYER].health = GameSession.MAX_HEALTH - 1
+	_expect(bool(kotori_game.hero_power_playability(GameSession.PLAYER).playable), "小鸟存在受伤目标时英雄技能必须可用")
+
+func _check_fatigue_death_log() -> void:
+	var game := _make_session()
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.deck.clear()
+	side.health = 1
+	side.fatigue = 0
+	game.log.clear()
+	game._start_turn(GameSession.PLAYER)
+	_expect(game.is_game_over() and game.winner == GameSession.AI, "回合开始的疲劳伤害必须能够结束对局")
+	var contains_false_turn_start := false
+	for entry: String in game.log:
+		if "回合开始" in entry:
+			contains_false_turn_start = true
+	_expect(not contains_false_turn_start, "疲劳致死后不能再记录该角色回合开始")
+
+func _check_core_limits_and_draw() -> void:
+	var game := _make_session()
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.hand.clear()
+	for index in GameSession.MAX_HAND:
+		side.hand.append(CardCatalog.get_card(CardCatalog.MINION_CARDS[index].id))
+	side.deck = [CardCatalog.get_card("balanced_star")]
+	game._draw_card(GameSession.PLAYER)
+	_expect(side.hand.size() == GameSession.MAX_HAND and side.deck.is_empty(), "满手牌抽牌时必须保持8张手牌并消耗牌库顶牌")
+	_expect("手牌已满" in game.log.back(), "爆牌必须写入战斗日志")
+	side.hand = [CardCatalog.get_card("stage_helper")]
+	side.board.clear()
+	for index in GameSession.MAX_BOARD:
+		side.board.append({"id": "board_%d" % index, "name": "测试随从", "cost": 1, "attack": 1, "health": 1, "max_health": 1, "can_attack": false, "trigger": "", "trigger_amount": 0})
+	side.mana = 7
+	var mana_before: int = side.mana
+	_expect(not bool(game.card_playability(GameSession.PLAYER, 0).playable), "战场满5个随从时手牌随从必须不可用")
+	_expect(not game.play_minion(GameSession.PLAYER, 0) and side.mana == mana_before and side.hand.size() == 1, "满战场召唤失败时不能扣费或移除手牌")
+	side.deck.clear()
+	side.health = 30
+	side.fatigue = 0
+	game._draw_card(GameSession.PLAYER)
+	game._draw_card(GameSession.PLAYER)
+	game._draw_card(GameSession.PLAYER)
+	_expect(side.health == 24 and side.fatigue == 3, "连续疲劳伤害必须按1、2、3点递增")
+	var draw_game := _make_session_for("yoshiko", "eli")
+	draw_game.phase = "battle"
+	draw_game.current_side = GameSession.PLAYER
+	draw_game.sides[GameSession.PLAYER].health = 1
+	draw_game.sides[GameSession.AI].health = 1
+	draw_game.sides[GameSession.PLAYER].mana = 1
+	draw_game.sides[GameSession.PLAYER].crystals = 1
+	draw_game.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("fallen_spark")]
+	_expect(draw_game.play_spell(GameSession.PLAYER, 0), "双方1血时堕天火花必须能够正常结算")
+	_expect(draw_game.is_game_over() and draw_game.winner == -1, "双方英雄同时死亡必须判定为平局")
+
+func _check_minion_placement() -> void:
+	var game := _make_session()
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.mana = 7
+	side.board = [
+		{"id": "eager_rookie", "name": "热情新人", "cost": 1, "attack": 2, "health": 1, "max_health": 1, "can_attack": false, "trigger": "", "trigger_amount": 0},
+		{"id": "steady_performer", "name": "稳健表演者", "cost": 2, "attack": 2, "health": 3, "max_health": 3, "can_attack": false, "trigger": "", "trigger_amount": 0},
+	]
+	side.hand = [CardCatalog.get_card("stage_helper")]
+	_expect(game.play_minion(GameSession.PLAYER, 0, 1), "玩家必须能够指定随从的战场放置位置")
+	_expect(side.board[0].id == "eager_rookie" and side.board[1].id == "stage_helper" and side.board[2].id == "steady_performer", "随从必须插入玩家指定的位置")
+	side.hand = [CardCatalog.get_card("practice_guard")]
+	var board_size_before: int = side.board.size()
+	_expect(not game.play_minion(GameSession.PLAYER, 0, board_size_before + 1), "越界的随从放置位置必须被拒绝")
+	_expect(side.board.size() == board_size_before and side.hand.size() == 1, "无效放置不能扣费、移除手牌或改变战场")
+
+func _check_combat_resolution() -> void:
+	var game := _make_session()
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	game.sides[GameSession.PLAYER].board = [{"id": "test_attacker", "name": "测试攻击者", "cost": 1, "attack": 2, "health": 2, "max_health": 2, "can_attack": true, "trigger": "", "trigger_amount": 0}]
+	game.sides[GameSession.AI].board = [{"id": "test_defender", "name": "测试防守者", "cost": 1, "attack": 2, "health": 2, "max_health": 2, "can_attack": false, "trigger": "", "trigger_amount": 0}]
+	_expect(game.attack(GameSession.PLAYER, 0, GameSession.AI, 0), "可攻击随从必须能够攻击合法的敌方随从")
+	_expect(game.sides[GameSession.PLAYER].board.is_empty() and game.sides[GameSession.AI].board.is_empty(), "同归于尽时双方随从都必须退场")
+	_expect(game.sides[GameSession.PLAYER].pending_stardust == 6 and game.sides[GameSession.AI].pending_stardust == 6, "双方随从同时死亡时双方都必须获得待结算星尘")
+
+func _check_staged_ai_turn() -> void:
+	var game := _make_session_for("eli", "yoshiko")
+	game.phase = "battle"
+	game.current_side = GameSession.AI
+	game.sides[GameSession.AI].mana = 1
+	game.sides[GameSession.AI].mana_max = 1
+	game.sides[GameSession.AI].hand = [CardCatalog.get_card("stage_helper")]
+	game.sides[GameSession.AI].board = [{"id": "eager_rookie", "name": "热情新人", "cost": 1, "attack": 2, "health": 1, "max_health": 1, "can_attack": true, "trigger": "", "trigger_amount": 0}]
+	game.sides[GameSession.PLAYER].board.clear()
+	game.begin_auto_turn(GameSession.AI)
+	var action_types: Array[String] = []
+	var action_texts: Array[String] = []
+	var attack_has_animation_metadata := false
+	var steps := 0
+	while game.current_side == GameSession.AI and steps < 10:
+		var action := game.auto_play_next_action()
+		_expect(bool(action.get("performed", false)), "AI单步执行器每一步都必须产生动作")
+		action_types.append(String(action.get("type", "")))
+		action_texts.append(String(action.get("text", "")))
+		if String(action.get("type", "")) == "attack":
+			attack_has_animation_metadata = action.has("attacker_side") and action.has("attacker_index") and action.has("target_side") and action.has("target_index")
+		steps += 1
+	_expect(game.current_side == GameSession.PLAYER, "AI单步动作完成后必须把回合交还玩家")
+	_expect(action_types.has("summon") and action_types.has("attack") and action_types.has("end_turn"), "AI回合必须拆分展示召唤、攻击与结束回合")
+	_expect(attack_has_animation_metadata, "AI攻击动作必须携带攻击者与目标位置信息")
+	_expect(steps >= 3, "AI回合不能在单个步骤中一次性结算")
+	_expect("召唤" in " ".join(action_texts) and "结束回合" in " ".join(action_texts), "AI动作说明必须包含主要动作而不是只显示最后一个附带效果")
 
 func _check_full_simulation() -> void:
 	var game := _make_session()
