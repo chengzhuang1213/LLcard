@@ -106,7 +106,31 @@ The implementation preserves the reference's major composition: enemy hand at th
 - P3: add dedicated circular hero portrait masks and ornamental health badges in a later UI-asset pass.
 - P3: add hover lift and a stronger playable-card glow after the base interaction animation set is finalized.
 
+## Functional update after the captured QA
+
+- The deck rule now requires 20 cards with at most two copies of the same card.
+- The builder now shows 20 selected-card slots, adds copies from the card pool, displays the selected copy count, and removes a copy when its selected slot is clicked.
+- The filter rail includes a one-click action that loads the selected hero's fixed 20-card recommended deck.
+- The existing deck-builder screenshots document the earlier ten-card layout and are not post-change visual evidence for the 20-card builder.
+- The right-side player resource panel is resource-only. Battle actions, errors and targeting instructions are displayed in the center prompt and the left battle log instead of being inserted above the resource values.
+
 ## Verification
+
+### Code-based battle usability pass
+
+- Moved the contextual action prompt into the actual gap between the two rendered minion rows so it no longer overlaps player units.
+- Increased battle-hand cards to `96×150`, raised title and rules-text minimum sizes, and widened the hand area to keep all eight cards inside the center lane.
+- Added a visible reason badge to every unplayable hand card instead of relying only on dimming and a mouse tooltip.
+- Replaced the centered right-side stack with fixed control slots, preventing resource, turn and confirmation controls from shifting when contextual buttons appear.
+- Added accessible names and descriptions to cards, minions, heroes, hero powers and placement slots; added high-contrast keyboard focus styles and logical focus restoration after the battle tree is rebuilt.
+
+### Battle test tooling
+
+- Added a battle-test entry on the role-selection screen. It configures both heroes, both hands, both boards and current minion health, both resource sets, the active side and whether AI is paused.
+- Paused AI turns expose a single-step action so class sequencing can be inspected without waiting through a full automatic turn.
+- The battle capture script now fails fast when incorrectly launched with the dummy headless renderer instead of hanging. A graphical scripted run creates normal, targeting, full-hand, full-board, paused-AI and test-configuration captures under `test-output/battle-captures/`.
+- The full-hand capture found and verified a lane overflow. Eight cards now scale to the center lane while smaller hands keep the larger standard card size.
+- Added deterministic nine-game recommended-deck smoke coverage plus a separate nine-game human playtest worksheet in `docs/MANUAL_PLAYTEST.md`.
 
 - Godot graphical capture completed at 1280×720 with the OpenGL compatibility renderer.
 - Automated gameplay checks cover card play, targets, hero powers, turn changes, resources and draw events.

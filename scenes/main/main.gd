@@ -10,10 +10,12 @@ const AI_ACTION_DELAY := 0.65
 const BOARD_ROW_WIDTH := 720.0
 const BOARD_MINION_WIDTH := 112.0
 const BOARD_MINION_HEIGHT := 154.0
+const HAND_CARD_SIZE := Vector2(96, 150)
 
 var selected_hero_id := ""
 var selected_card_ids: Array[String] = []
 var card_buttons: Dictionary = {}
+var card_copy_labels: Dictionary = {}
 var selection_label: Label
 var confirm_deck_button: Button
 var session: GameSession
@@ -35,12 +37,26 @@ var deck_cost_filter := -1
 var deck_preview_card_id := ""
 var deck_detail_box: VBoxContainer
 var selected_strip: HBoxContainer
+var selected_strip_title: Label
 var ai_turn_running := false
 var battle_message := ""
 var battle_message_is_error := false
 var end_turn_armed := false
 var result_transition_running := false
 var action_animation_running := false
+var battle_focus_key := ""
+var battle_focus_controls: Dictionary = {}
+var test_mode_enabled := false
+var test_ai_paused := true
+var test_player_hero_id := "kotori"
+var test_ai_hero_id := "eli"
+var test_current_side := GameSession.PLAYER
+var test_player_hand_ids: Array[String] = ["mutual_support", "healing_melody"]
+var test_ai_hand_ids: Array[String] = ["perfect_conductor", "stage_helper"]
+var test_player_board_specs: Array[Dictionary] = [{"id": "healing_lead", "health": 4}]
+var test_ai_board_specs: Array[Dictionary] = [{"id": "steady_performer", "health": 3}]
+var test_player_resources := {"health": 30, "mana": 7, "mana_max": 7, "crystals": 3, "stardust": 0, "pending_stardust": 0}
+var test_ai_resources := {"health": 30, "mana": 7, "mana_max": 7, "crystals": 3, "stardust": 0, "pending_stardust": 0}
 
 func _ready() -> void:
 	var app_theme := Theme.new()
@@ -79,6 +95,7 @@ func _title(text_value: String, size: int = 30) -> Label:
 	return label
 
 func _show_hero_selection() -> void:
+	test_mode_enabled = false
 	var box := _screen_box()
 	box.add_child(_title("学园偶像卡牌对战", 36))
 	box.add_child(_title("选择角色", 24))
@@ -109,6 +126,336 @@ func _show_hero_selection() -> void:
 	rules.text = "30生命 · 费用1至7 · 随从死亡获得6点待结算星尘 · 10星尘转化1颗水晶"
 	rules.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	box.add_child(rules)
+	var test_mode := Button.new()
+	test_mode.text = "战斗测试模式"
+	test_mode.tooltip_text = "直接配置职业、手牌、战场、资源和当前回合"
+	test_mode.custom_minimum_size = Vector2(260, 52)
+	test_mode.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
+	test_mode.pressed.connect(_show_battle_test_setup)
+	box.add_child(test_mode)
+
+func _show_battle_test_setup() -> void:
+	_clear_screen()
+	var root := Control.new()
+	root.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	add_child(root)
+	var background := TextureRect.new()
+	background.texture = load("res://assets/ui/battle-board.png")
+	background.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	background.expand_mode = TextureRect.EXPAND_IGNORE_SIZE
+	background.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
+	background.modulate = Color("#596270")
+	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	root.add_child(background)
+	var back := Button.new()
+	back.text = "← 返回角色选择"
+	back.pressed.connect(_show_hero_selection)
+	_place_control(back, 0.015, 0.02, 0.17, 0.085)
+	root.add_child(back)
+	var heading := _title("战斗测试模式", 30)
+	_place_control(heading, 0.34, 0.015, 0.66, 0.08)
+	root.add_child(heading)
+	var start := Button.new()
+	start.text = "直接进入战斗"
+	start.add_theme_font_size_override("font_size", 20)
+	start.pressed.connect(_start_test_battle)
+	_place_control(start, 0.82, 0.02, 0.985, 0.09)
+	root.add_child(start)
+	var scroll := ScrollContainer.new()
+	_place_control(scroll, 0.015, 0.10, 0.985, 0.985)
+	root.add_child(scroll)
+	var content := VBoxContainer.new()
+	content.custom_minimum_size.x = 1210
+	content.add_theme_constant_override("separation", 12)
+	scroll.add_child(content)
+	var match_panel := PanelContainer.new()
+	match_panel.add_theme_stylebox_override("panel", _panel_style(Color("#101620ee"), Color("#8a734e"), 2, 8))
+	content.add_child(match_panel)
+	var match_row := HBoxContainer.new()
+	match_row.add_theme_constant_override("separation", 16)
+	match_panel.add_child(match_row)
+	match_row.add_child(_test_labeled_hero_selector("玩家职业", test_player_hero_id, GameSession.PLAYER))
+	match_row.add_child(_test_labeled_hero_selector("AI职业", test_ai_hero_id, GameSession.AI))
+	var turn_box := VBoxContainer.new()
+	turn_box.add_child(_filter_heading("当前回合"))
+	var turn_selector := OptionButton.new()
+	turn_selector.add_item("玩家回合")
+	turn_selector.set_item_metadata(0, GameSession.PLAYER)
+	turn_selector.add_item("AI回合")
+	turn_selector.set_item_metadata(1, GameSession.AI)
+	turn_selector.select(0 if test_current_side == GameSession.PLAYER else 1)
+	turn_selector.item_selected.connect(_set_test_current_side.bind(turn_selector))
+	turn_box.add_child(turn_selector)
+	match_row.add_child(turn_box)
+	var pause_box := VBoxContainer.new()
+	pause_box.add_child(_filter_heading("AI控制"))
+	var pause_ai := CheckBox.new()
+	pause_ai.text = "暂停AI（可单步执行）"
+	pause_ai.button_pressed = test_ai_paused
+	pause_ai.toggled.connect(_set_test_ai_paused)
+	pause_box.add_child(pause_ai)
+	match_row.add_child(pause_box)
+	var resource_row := HBoxContainer.new()
+	resource_row.add_theme_constant_override("separation", 12)
+	content.add_child(resource_row)
+	resource_row.add_child(_make_test_resource_panel("玩家资源", GameSession.PLAYER))
+	resource_row.add_child(_make_test_resource_panel("AI资源", GameSession.AI))
+	var zone_row := HBoxContainer.new()
+	zone_row.add_theme_constant_override("separation", 10)
+	content.add_child(zone_row)
+	zone_row.add_child(_make_test_hand_panel("玩家手牌", GameSession.PLAYER))
+	zone_row.add_child(_make_test_board_panel("玩家战场", GameSession.PLAYER))
+	zone_row.add_child(_make_test_hand_panel("AI手牌", GameSession.AI))
+	zone_row.add_child(_make_test_board_panel("AI战场", GameSession.AI))
+
+func _test_labeled_hero_selector(title_text: String, hero_id: String, side_index: int) -> VBoxContainer:
+	var box := VBoxContainer.new()
+	box.custom_minimum_size.x = 220
+	box.add_child(_filter_heading(title_text))
+	var selector := OptionButton.new()
+	var selected_index := 0
+	for hero: Dictionary in HeroCatalog.all_heroes():
+		selector.add_item(String(hero.name))
+		selector.set_item_metadata(selector.item_count - 1, String(hero.id))
+		if String(hero.id) == hero_id:
+			selected_index = selector.item_count - 1
+	selector.select(selected_index)
+	selector.item_selected.connect(_set_test_hero.bind(selector, side_index))
+	box.add_child(selector)
+	return box
+
+func _make_test_resource_panel(title_text: String, side_index: int) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size.x = 590
+	panel.add_theme_stylebox_override("panel", _panel_style(Color("#111923e8"), Color("#587792" if side_index == GameSession.AI else "#745a82"), 2, 8))
+	var column := VBoxContainer.new()
+	panel.add_child(column)
+	column.add_child(_filter_heading(title_text))
+	var grid := GridContainer.new()
+	grid.columns = 6
+	grid.add_theme_constant_override("h_separation", 8)
+	grid.add_theme_constant_override("v_separation", 6)
+	column.add_child(grid)
+	var settings: Dictionary = test_player_resources if side_index == GameSession.PLAYER else test_ai_resources
+	for entry in [["生命", "health", 1, 30], ["当前费用", "mana", 0, 7], ["费用上限", "mana_max", 0, 7], ["水晶", "crystals", 0, 3], ["星尘", "stardust", 0, 20], ["待结算", "pending_stardust", 0, 30]]:
+		var label := Label.new()
+		label.text = String(entry[0])
+		grid.add_child(label)
+		var spin := SpinBox.new()
+		spin.min_value = float(entry[2])
+		spin.max_value = float(entry[3])
+		spin.value = float(settings[String(entry[1])])
+		spin.custom_minimum_size.x = 78
+		spin.value_changed.connect(_set_test_resource.bind(side_index, String(entry[1])))
+		grid.add_child(spin)
+	return panel
+
+func _make_test_hand_panel(title_text: String, side_index: int) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(290, 330)
+	panel.add_theme_stylebox_override("panel", _panel_style(Color("#111720ed"), Color("#8a734e"), 2, 8))
+	var column := VBoxContainer.new()
+	panel.add_child(column)
+	var ids: Array[String] = test_player_hand_ids if side_index == GameSession.PLAYER else test_ai_hand_ids
+	column.add_child(_filter_heading("%s（%d/%d）" % [title_text, ids.size(), GameSession.MAX_HAND]))
+	var selector := _make_test_card_selector(side_index, false)
+	column.add_child(selector)
+	var add := Button.new()
+	add.text = "加入手牌"
+	add.disabled = ids.size() >= GameSession.MAX_HAND
+	add.pressed.connect(_test_add_hand_card.bind(side_index, selector))
+	column.add_child(add)
+	var list := VBoxContainer.new()
+	column.add_child(list)
+	for index in ids.size():
+		var card := CardCatalog.get_card(ids[index])
+		var row := HBoxContainer.new()
+		var label := Label.new()
+		label.text = "%d. %s" % [index + 1, card.name]
+		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(label)
+		var remove := Button.new()
+		remove.text = "移除"
+		remove.pressed.connect(_test_remove_hand_card.bind(side_index, index))
+		row.add_child(remove)
+		list.add_child(row)
+	return panel
+
+func _make_test_board_panel(title_text: String, side_index: int) -> PanelContainer:
+	var panel := PanelContainer.new()
+	panel.custom_minimum_size = Vector2(290, 330)
+	panel.add_theme_stylebox_override("panel", _panel_style(Color("#111720ed"), Color("#8a734e"), 2, 8))
+	var column := VBoxContainer.new()
+	panel.add_child(column)
+	var specs: Array[Dictionary] = test_player_board_specs if side_index == GameSession.PLAYER else test_ai_board_specs
+	column.add_child(_filter_heading("%s（%d/%d）" % [title_text, specs.size(), GameSession.MAX_BOARD]))
+	var selector := _make_test_card_selector(side_index, true)
+	column.add_child(selector)
+	var add_row := HBoxContainer.new()
+	var health := SpinBox.new()
+	health.min_value = 1
+	health.max_value = 30
+	health.value = 1
+	health.tooltip_text = "加入战场时的当前生命"
+	add_row.add_child(health)
+	var add := Button.new()
+	add.text = "加入战场"
+	add.disabled = specs.size() >= GameSession.MAX_BOARD
+	add.pressed.connect(_test_add_board_unit.bind(side_index, selector, health))
+	add_row.add_child(add)
+	column.add_child(add_row)
+	for index in specs.size():
+		var spec: Dictionary = specs[index]
+		var card := CardCatalog.get_card(String(spec.id))
+		var row := HBoxContainer.new()
+		var label := Label.new()
+		label.text = "%d. %s" % [index + 1, card.name]
+		label.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+		row.add_child(label)
+		var hp := SpinBox.new()
+		hp.min_value = 1
+		hp.max_value = int(card.health)
+		hp.value = clampi(int(spec.health), 1, int(card.health))
+		hp.custom_minimum_size.x = 72
+		hp.value_changed.connect(_set_test_board_health.bind(side_index, index))
+		row.add_child(hp)
+		var remove := Button.new()
+		remove.text = "移除"
+		remove.pressed.connect(_test_remove_board_unit.bind(side_index, index))
+		row.add_child(remove)
+		column.add_child(row)
+	return panel
+
+func _make_test_card_selector(side_index: int, minions_only: bool) -> OptionButton:
+	var selector := OptionButton.new()
+	var hero_id := test_player_hero_id if side_index == GameSession.PLAYER else test_ai_hero_id
+	for card: Dictionary in CardCatalog.available_cards(hero_id):
+		if minions_only and String(card.type) != "minion":
+			continue
+		selector.add_item("%d费 · %s" % [card.cost, card.name])
+		selector.set_item_metadata(selector.item_count - 1, String(card.id))
+	return selector
+
+func _set_test_hero(index: int, selector: OptionButton, side_index: int) -> void:
+	var hero_id := String(selector.get_item_metadata(index))
+	if side_index == GameSession.PLAYER:
+		test_player_hero_id = hero_id
+		test_player_hand_ids.clear()
+		test_player_board_specs.clear()
+	else:
+		test_ai_hero_id = hero_id
+		test_ai_hand_ids.clear()
+		test_ai_board_specs.clear()
+	_show_battle_test_setup()
+
+func _set_test_current_side(index: int, selector: OptionButton) -> void:
+	test_current_side = int(selector.get_item_metadata(index))
+
+func _set_test_ai_paused(value: bool) -> void:
+	test_ai_paused = value
+
+func _set_test_resource(value: float, side_index: int, key: String) -> void:
+	var settings: Dictionary = test_player_resources if side_index == GameSession.PLAYER else test_ai_resources
+	settings[key] = int(value)
+	if key == "mana_max" and int(settings.mana) > int(settings.mana_max):
+		settings.mana = int(settings.mana_max)
+
+func _test_add_hand_card(side_index: int, selector: OptionButton) -> void:
+	if selector.item_count == 0:
+		return
+	var card_id := String(selector.get_item_metadata(selector.selected))
+	if side_index == GameSession.PLAYER:
+		if test_player_hand_ids.size() < GameSession.MAX_HAND:
+			test_player_hand_ids.append(card_id)
+	else:
+		if test_ai_hand_ids.size() < GameSession.MAX_HAND:
+			test_ai_hand_ids.append(card_id)
+	_show_battle_test_setup()
+
+func _test_remove_hand_card(side_index: int, index: int) -> void:
+	var ids: Array[String] = test_player_hand_ids if side_index == GameSession.PLAYER else test_ai_hand_ids
+	if index >= 0 and index < ids.size():
+		ids.remove_at(index)
+	_show_battle_test_setup()
+
+func _test_add_board_unit(side_index: int, selector: OptionButton, health: SpinBox) -> void:
+	if selector.item_count == 0:
+		return
+	var card_id := String(selector.get_item_metadata(selector.selected))
+	var card := CardCatalog.get_card(card_id)
+	var spec := {"id": card_id, "health": clampi(int(health.value), 1, int(card.health))}
+	if side_index == GameSession.PLAYER:
+		if test_player_board_specs.size() < GameSession.MAX_BOARD:
+			test_player_board_specs.append(spec)
+	else:
+		if test_ai_board_specs.size() < GameSession.MAX_BOARD:
+			test_ai_board_specs.append(spec)
+	_show_battle_test_setup()
+
+func _set_test_board_health(value: float, side_index: int, index: int) -> void:
+	var specs: Array[Dictionary] = test_player_board_specs if side_index == GameSession.PLAYER else test_ai_board_specs
+	if index >= 0 and index < specs.size():
+		specs[index].health = int(value)
+
+func _test_remove_board_unit(side_index: int, index: int) -> void:
+	var specs: Array[Dictionary] = test_player_board_specs if side_index == GameSession.PLAYER else test_ai_board_specs
+	if index >= 0 and index < specs.size():
+		specs.remove_at(index)
+	_show_battle_test_setup()
+
+func _start_test_battle() -> void:
+	test_mode_enabled = true
+	selected_hero_id = test_player_hero_id
+	selected_card_ids = CardCatalog.recommended_deck(test_player_hero_id)
+	session = GameSession.new()
+	session.setup(test_player_hero_id, test_ai_hero_id, selected_card_ids, 20260720)
+	session.phase = "battle"
+	session.current_side = test_current_side
+	session.log.clear()
+	session.log.append("战斗测试模式：已载入自定义局面。")
+	_apply_test_side(GameSession.PLAYER, test_player_hand_ids, test_player_board_specs, test_player_resources)
+	_apply_test_side(GameSession.AI, test_ai_hand_ids, test_ai_board_specs, test_ai_resources)
+	draw_event_cursor = session.draw_events.size()
+	_clear_targeting_state()
+	end_turn_armed = false
+	battle_message = "测试局面已载入"
+	battle_message_is_error = false
+	_render_battle()
+	await _run_ai_if_needed()
+
+func _apply_test_side(side_index: int, hand_ids: Array[String], board_specs: Array[Dictionary], settings: Dictionary) -> void:
+	var side: Dictionary = session.sides[side_index]
+	side.health = int(settings.health)
+	side.mana_max = int(settings.mana_max)
+	side.mana = mini(int(settings.mana), int(settings.mana_max))
+	side.crystals = int(settings.crystals)
+	side.stardust = int(settings.stardust)
+	side.pending_stardust = int(settings.pending_stardust)
+	side.power_used = false
+	side.fatigue = 0
+	side.hand.clear()
+	for card_id: String in hand_ids:
+		side.hand.append(CardCatalog.get_card(card_id))
+	side.deck.clear()
+	for card_id: String in CardCatalog.recommended_deck(String(side.hero.id)):
+		side.deck.append(CardCatalog.get_card(card_id))
+	side.board.clear()
+	for spec: Dictionary in board_specs:
+		var card := CardCatalog.get_card(String(spec.id))
+		if card.is_empty() or String(card.type) != "minion":
+			continue
+		side.board.append({
+			"id": card.id,
+			"name": card.name,
+			"cost": card.cost,
+			"attack": card.attack,
+			"health": clampi(int(spec.health), 1, int(card.health)),
+			"max_health": card.health,
+			"can_attack": side_index == test_current_side,
+			"trigger": String(card.get("trigger", "")),
+			"trigger_amount": int(card.get("trigger_amount", card.get("amount", 0))),
+			"text": String(card.get("text", "")),
+		})
 
 func _choose_hero(hero_id: String) -> void:
 	selected_hero_id = hero_id
@@ -139,11 +486,11 @@ func _show_deck_builder() -> void:
 	back.pressed.connect(_show_hero_selection)
 	_place_control(back, 0.015, 0.025, 0.17, 0.095)
 	root.add_child(back)
-	var heading := _title("%s的测试牌组" % hero.name, 30)
+	var heading := _title("%s的20张测试牌组" % hero.name, 30)
 	heading.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	_place_control(heading, 0.28, 0.015, 0.72, 0.075)
 	root.add_child(heading)
-	selection_label = _title("已选择 %d/10" % selected_card_ids.size(), 22)
+	selection_label = _title("已选择 %d/%d · 同名最多%d张" % [selected_card_ids.size(), CardCatalog.DECK_SIZE, CardCatalog.MAX_COPIES_PER_CARD], 22)
 	_place_control(selection_label, 0.38, 0.075, 0.62, 0.13)
 	root.add_child(selection_label)
 	var sidebar := PanelContainer.new()
@@ -189,6 +536,11 @@ func _show_deck_builder() -> void:
 	reset.text = "重置筛选"
 	reset.pressed.connect(_reset_deck_filters)
 	filters.add_child(reset)
+	var recommended := Button.new()
+	recommended.text = "一键使用推荐牌组"
+	recommended.tooltip_text = "载入与AI平衡测试相同的20张推荐牌组"
+	recommended.pressed.connect(_use_recommended_deck)
+	filters.add_child(recommended)
 	var tabs := HBoxContainer.new()
 	tabs.alignment = BoxContainer.ALIGNMENT_CENTER
 	tabs.add_theme_constant_override("separation", 0)
@@ -214,6 +566,7 @@ func _show_deck_builder() -> void:
 	scroll.add_child(grouped_cards)
 	card_buttons.clear()
 	var visible_cards := _filtered_deck_cards()
+	card_copy_labels.clear()
 	for cost in range(1, 8):
 		var cost_cards: Array[Dictionary] = []
 		for card: Dictionary in visible_cards:
@@ -232,12 +585,15 @@ func _show_deck_builder() -> void:
 		grouped_cards.add_child(grid)
 		for card: Dictionary in cost_cards:
 			var button := Button.new()
-			button.toggle_mode = true
-			button.button_pressed = selected_card_ids.has(String(card.id))
 			_configure_card_button(button, card, selected_hero_id, Vector2(132, 198))
-			button.toggled.connect(_on_card_toggled.bind(String(card.id)))
+			button.pressed.connect(_on_card_added.bind(String(card.id)))
 			button.mouse_entered.connect(_show_deck_card_detail.bind(String(card.id)))
+			var copy_badge := _make_stat_badge("", Color("#1b3f2b"), Color("#bce3c5"), 13)
+			copy_badge.visible = false
+			button.add_child(copy_badge)
+			_place_control(copy_badge, 0.36, 0.015, 0.64, 0.16)
 			card_buttons[card.id] = button
+			card_copy_labels[card.id] = copy_badge
 			grid.add_child(button)
 	var detail_panel := PanelContainer.new()
 	detail_panel.add_theme_stylebox_override("panel", _panel_style(Color("#101620ef"), Color("#8a734e"), 2, 8))
@@ -254,9 +610,9 @@ func _show_deck_builder() -> void:
 	root.add_child(selected_panel)
 	var selected_box := VBoxContainer.new()
 	selected_panel.add_child(selected_box)
-	var selected_title := Label.new()
-	selected_title.text = "已选卡牌  %d/10" % selected_card_ids.size()
-	selected_box.add_child(selected_title)
+	selected_strip_title = Label.new()
+	selected_strip_title.text = "已选卡牌  %d/%d（点击下方已选牌可移除）" % [selected_card_ids.size(), CardCatalog.DECK_SIZE]
+	selected_box.add_child(selected_strip_title)
 	selected_strip = HBoxContainer.new()
 	selected_strip.add_theme_constant_override("separation", 5)
 	selected_box.add_child(selected_strip)
@@ -264,7 +620,7 @@ func _show_deck_builder() -> void:
 	confirm_deck_button = Button.new()
 	confirm_deck_button.text = "确认并开始测试"
 	confirm_deck_button.add_theme_font_size_override("font_size", 20)
-	confirm_deck_button.disabled = selected_card_ids.size() != 10
+	confirm_deck_button.disabled = selected_card_ids.size() != CardCatalog.DECK_SIZE
 	confirm_deck_button.pressed.connect(_start_match)
 	_place_control(confirm_deck_button, 0.81, 0.85, 0.985, 0.985)
 	root.add_child(confirm_deck_button)
@@ -309,6 +665,12 @@ func _reset_deck_filters() -> void:
 	deck_scope_filter = "all"
 	_show_deck_builder()
 
+func _use_recommended_deck() -> void:
+	selected_card_ids = CardCatalog.recommended_deck(selected_hero_id)
+	deck_preview_card_id = ""
+	_refresh_card_selection_state()
+	_refresh_deck_detail()
+
 func _show_deck_card_detail(card_id: String) -> void:
 	deck_preview_card_id = card_id
 	_refresh_deck_detail()
@@ -344,54 +706,63 @@ func _refresh_deck_detail() -> void:
 func _refresh_selected_strip() -> void:
 	if selected_strip == null or not is_instance_valid(selected_strip):
 		return
+	if selected_strip_title != null and is_instance_valid(selected_strip_title):
+		selected_strip_title.text = "已选卡牌  %d/%d（点击下方已选牌可移除）" % [selected_card_ids.size(), CardCatalog.DECK_SIZE]
 	for child in selected_strip.get_children():
 		selected_strip.remove_child(child)
 		child.queue_free()
-	for index in 10:
-		var slot := PanelContainer.new()
-		slot.custom_minimum_size = Vector2(48, 28)
-		slot.add_theme_stylebox_override("panel", _panel_style(Color("#101319"), Color("#786746"), 1, 12))
-		var slot_label := Label.new()
-		slot_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
-		slot_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	for index in CardCatalog.DECK_SIZE:
+		var slot := Button.new()
+		slot.custom_minimum_size = Vector2(26, 28)
+		slot.add_theme_font_size_override("font_size", 13)
 		if index < selected_card_ids.size():
 			var card := CardCatalog.get_card(selected_card_ids[index])
-			slot_label.text = str(card.cost)
+			slot.text = str(card.cost)
 			slot.tooltip_text = String(card.name)
+			slot.pressed.connect(_remove_selected_card.bind(index))
 		else:
-			slot_label.text = str(index + 1)
-			slot_label.add_theme_color_override("font_color", Color("#777777"))
+			slot.text = str(index + 1)
+			slot.disabled = true
 		slot.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 		slot.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-		slot.add_child(slot_label)
 		selected_strip.add_child(slot)
 
-func _on_card_toggled(pressed: bool, card_id: String) -> void:
+func _on_card_added(card_id: String) -> void:
 	deck_preview_card_id = card_id
-	if pressed:
-		if selected_card_ids.size() >= 10:
-			card_buttons[card_id].set_pressed_no_signal(false)
-			return
-		selected_card_ids.append(card_id)
-	else:
-		selected_card_ids.erase(card_id)
+	if selected_card_ids.size() >= CardCatalog.DECK_SIZE:
+		return
+	if selected_card_ids.count(card_id) >= CardCatalog.MAX_COPIES_PER_CARD:
+		return
+	selected_card_ids.append(card_id)
 	_refresh_card_selection_state()
 	_refresh_deck_detail()
+
+func _remove_selected_card(index: int) -> void:
+	if index < 0 or index >= selected_card_ids.size():
+		return
+	selected_card_ids.remove_at(index)
+	_refresh_card_selection_state()
 
 func _refresh_card_selection_state() -> void:
 	if selection_label == null:
 		return
-	selection_label.text = "已选择 %d/10" % selected_card_ids.size()
-	confirm_deck_button.disabled = selected_card_ids.size() != 10
+	selection_label.text = "已选择 %d/%d · 同名最多%d张" % [selected_card_ids.size(), CardCatalog.DECK_SIZE, CardCatalog.MAX_COPIES_PER_CARD]
+	confirm_deck_button.disabled = selected_card_ids.size() != CardCatalog.DECK_SIZE
 	_refresh_selected_strip()
 	for card_id: String in card_buttons:
 		var button: Button = card_buttons[card_id]
-		button.disabled = selected_card_ids.size() >= 10 and not button.button_pressed
+		var copies := selected_card_ids.count(card_id)
+		button.disabled = selected_card_ids.size() >= CardCatalog.DECK_SIZE or copies >= CardCatalog.MAX_COPIES_PER_CARD
 		button.modulate = Color(0.55, 0.55, 0.58, 0.82) if button.disabled else Color.WHITE
+		var copy_badge: Label = card_copy_labels.get(card_id)
+		if copy_badge != null:
+			copy_badge.text = "×%d" % copies
+			copy_badge.visible = copies > 0
 
 func _start_match() -> void:
 	if not CardCatalog.validate_selection(selected_card_ids, selected_hero_id).is_empty():
 		return
+	test_mode_enabled = false
 	_clear_targeting_state()
 	end_turn_armed = false
 	result_transition_running = false
@@ -446,6 +817,8 @@ func _confirm_mulligan() -> void:
 func _run_ai_if_needed() -> void:
 	if session == null or session.phase != "battle" or session.current_side != GameSession.AI or ai_turn_running:
 		return
+	if test_mode_enabled and test_ai_paused:
+		return
 	ai_turn_running = true
 	_clear_targeting_state()
 	battle_message = "对方回合开始"
@@ -475,6 +848,20 @@ func _run_ai_if_needed() -> void:
 	elif session != null and session.is_game_over():
 		_show_result()
 
+func _test_step_ai() -> void:
+	if not test_mode_enabled or not test_ai_paused or session == null or session.phase != "battle" or session.current_side != GameSession.AI:
+		return
+	if session.auto_side != GameSession.AI:
+		session.begin_auto_turn(GameSession.AI)
+	var action := session.auto_play_next_action()
+	if bool(action.get("performed", false)):
+		battle_message = String(action.get("text", "AI已执行一步"))
+		battle_message_is_error = false
+	else:
+		battle_message = "AI当前没有可执行动作"
+		battle_message_is_error = true
+	_render_battle()
+
 func _render_battle(force_battle_view: bool = false) -> void:
 	if session.is_game_over() and not force_battle_view:
 		if not ai_turn_running and not result_transition_running:
@@ -482,6 +869,7 @@ func _render_battle(force_battle_view: bool = false) -> void:
 			_render_battle(true)
 			_show_result_after_delay()
 		return
+	_remember_battle_focus()
 	_clear_screen()
 	var battle := Control.new()
 	battle.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
@@ -495,12 +883,28 @@ func _render_battle(force_battle_view: bool = false) -> void:
 	background.stretch_mode = TextureRect.STRETCH_KEEP_ASPECT_COVERED
 	background.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	battle.add_child(background)
+	if test_mode_enabled:
+		var test_toolbar := HBoxContainer.new()
+		test_toolbar.alignment = BoxContainer.ALIGNMENT_END
+		test_toolbar.add_theme_constant_override("separation", 6)
+		_place_control(test_toolbar, 0.70, 0.015, 0.985, 0.085)
+		battle.add_child(test_toolbar)
+		var configure := Button.new()
+		configure.text = "测试配置"
+		configure.pressed.connect(_show_battle_test_setup)
+		test_toolbar.add_child(configure)
+		if test_ai_paused and session.current_side == GameSession.AI:
+			var step_ai := Button.new()
+			step_ai.text = "执行AI一步"
+			step_ai.pressed.connect(_test_step_ai)
+			test_toolbar.add_child(step_ai)
 	var ai_side: Dictionary = session.sides[GameSession.AI]
 	var player_side: Dictionary = session.sides[GameSession.PLAYER]
 	deck_anchors.clear()
 	hand_anchors.clear()
 	board_anchors.clear()
 	hero_anchors.clear()
+	battle_focus_controls.clear()
 	var ai_hand := _make_hidden_hand(ai_side.hand.size(), String(ai_side.hero.id), GameSession.AI)
 	_place_control(ai_hand, 0.34, -0.025, 0.72, 0.13)
 	battle.add_child(ai_hand)
@@ -516,6 +920,23 @@ func _render_battle(force_battle_view: bool = false) -> void:
 	var player_board := _make_board(GameSession.PLAYER)
 	_place_control(player_board, 0.245, 0.505, 0.835, 0.755)
 	battle.add_child(player_board)
+	var prompt_text := _battle_prompt()
+	if not battle_message.is_empty() or not _selection_instruction().is_empty():
+		var prompt_panel := PanelContainer.new()
+		prompt_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
+		prompt_panel.z_index = 20
+		prompt_panel.add_theme_stylebox_override("panel", _panel_style(Color("#111720e8"), Color("#b79a67"), 2, 12))
+		var prompt_label := Label.new()
+		prompt_label.text = prompt_text
+		prompt_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+		prompt_label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+		prompt_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+		prompt_label.add_theme_font_size_override("font_size", 14)
+		if battle_message_is_error:
+			prompt_label.add_theme_color_override("font_color", Color("#ffb1a8"))
+		prompt_panel.add_child(prompt_label)
+		_place_control(prompt_panel, 0.31, 0.42, 0.77, 0.49)
+		battle.add_child(prompt_panel)
 	var player_hero_panel := _make_hero_panel(GameSession.PLAYER)
 	_place_control(player_hero_panel, 0.025, 0.69, 0.235, 0.965)
 	battle.add_child(player_hero_panel)
@@ -524,21 +945,29 @@ func _render_battle(force_battle_view: bool = false) -> void:
 	battle.add_child(player_deck)
 	var hand_row := HBoxContainer.new()
 	hand_row.alignment = BoxContainer.ALIGNMENT_CENTER
-	hand_row.add_theme_constant_override("separation", 6)
+	hand_row.add_theme_constant_override("separation", 5)
 	hand_anchors[GameSession.PLAYER] = hand_row
-	_place_control(hand_row, 0.18, 0.755, 0.785, 0.995)
+	_place_control(hand_row, 0.245, 0.775, 0.79, 0.995)
 	battle.add_child(hand_row)
+	var hand_card_width := HAND_CARD_SIZE.x
+	if not player_side.hand.is_empty():
+		hand_card_width = minf(hand_card_width, floor((696.0 - 5.0 * float(player_side.hand.size() - 1)) / float(player_side.hand.size())))
+	var hand_card_size := Vector2(maxf(72.0, hand_card_width), HAND_CARD_SIZE.y)
 	for index in player_side.hand.size():
 		var card: Dictionary = player_side.hand[index]
 		var card_button := Button.new()
-		_configure_card_button(card_button, card, String(player_side.hero.id), Vector2(92, 138))
+		_configure_card_button(card_button, card, String(player_side.hero.id), hand_card_size)
+		_register_battle_focus(card_button, "hand:%d" % index)
 		var playability := session.card_playability(GameSession.PLAYER, index)
 		card_button.disabled = not bool(playability.playable)
 		card_button.toggle_mode = true
 		card_button.button_pressed = index == selected_spell_hand_index or index == selected_minion_hand_index or index == selected_instant_spell_hand_index
 		if card_button.disabled:
 			card_button.modulate = Color(0.55, 0.55, 0.58, 0.82)
-			card_button.tooltip_text += "\n不可使用：%s" % String(playability.reason)
+			var unavailable_reason := String(playability.reason)
+			card_button.tooltip_text += "\n不可使用：%s" % unavailable_reason
+			card_button.accessibility_description = "%s。当前不可使用：%s" % [_card_text(card), unavailable_reason]
+			_add_unavailable_badge(card_button, unavailable_reason)
 		card_button.pressed.connect(_play_card.bind(index))
 		hand_row.add_child(card_button)
 		card_button.rotation_degrees = float(index) * 1.4 - float(player_side.hand.size() - 1) * 0.7
@@ -572,9 +1001,7 @@ func _render_battle(force_battle_view: bool = false) -> void:
 	_place_control(left_log, 0.04, 0.37, 0.225, 0.665)
 	battle.add_child(left_log)
 	log_scroll.set_deferred("scroll_vertical", 1000000)
-	var right_bar := VBoxContainer.new()
-	right_bar.alignment = BoxContainer.ALIGNMENT_CENTER
-	right_bar.add_theme_constant_override("separation", 10)
+	var right_bar := Control.new()
 	_place_control(right_bar, 0.86, 0.12, 0.975, 0.92)
 	battle.add_child(right_bar)
 	var ai_resource_panel := PanelContainer.new()
@@ -586,48 +1013,59 @@ func _render_battle(force_battle_view: bool = false) -> void:
 	ai_resource_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	ai_resource_panel.add_child(ai_resource_label)
 	right_bar.add_child(ai_resource_panel)
+	_place_control(ai_resource_panel, 0.0, 0.0, 1.0, 0.22)
 	var turn_status := Label.new()
-	turn_status.text = "对方行动中" if ai_turn_running else ("你的回合" if session.current_side == GameSession.PLAYER else "敌方回合")
+	turn_status.text = "AI已暂停" if test_mode_enabled and test_ai_paused and session.current_side == GameSession.AI else ("对方行动中" if ai_turn_running else ("你的回合" if session.current_side == GameSession.PLAYER else "敌方回合"))
 	turn_status.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	turn_status.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	turn_status.custom_minimum_size.y = 92
 	turn_status.add_theme_font_size_override("font_size", 22)
 	turn_status.add_theme_stylebox_override("normal", _panel_style(Color("#10263bdd"), Color("#b79a67"), 3, 46))
 	right_bar.add_child(turn_status)
+	_place_control(turn_status, 0.0, 0.24, 1.0, 0.40)
 	var end_turn := Button.new()
 	end_turn.text = "确认结束回合" if end_turn_armed else "结束回合"
 	end_turn.custom_minimum_size = Vector2(0, 60)
 	end_turn.add_theme_font_size_override("font_size", 22)
 	end_turn.disabled = session.current_side != GameSession.PLAYER
+	end_turn.accessibility_name = end_turn.text
 	end_turn.pressed.connect(_end_player_turn)
 	right_bar.add_child(end_turn)
+	_register_battle_focus(end_turn, "end_turn")
+	_place_control(end_turn, 0.0, 0.42, 1.0, 0.53)
 	var resource_panel := PanelContainer.new()
 	resource_panel.add_theme_stylebox_override("panel", _panel_style(Color("#16131dcc"), Color("#745a82"), 2, 10))
 	var resource_label := Label.new()
-	resource_label.text = "%s\n费用  %d/%d\n水晶  %d/3\n星尘  %d\n待结算  +%d" % [_battle_prompt(), player_side.mana, player_side.mana_max, player_side.crystals, player_side.stardust, player_side.pending_stardust]
+	resource_label.text = "己方资源\n费用  %d/%d\n水晶  %d/3\n星尘  %d\n待结算  +%d" % [player_side.mana, player_side.mana_max, player_side.crystals, player_side.stardust, player_side.pending_stardust]
 	resource_label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	resource_label.add_theme_font_size_override("font_size", 16)
 	resource_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
-	if battle_message_is_error:
-		resource_label.add_theme_color_override("font_color", Color("#ffb1a8"))
 	resource_panel.add_child(resource_label)
 	right_bar.add_child(resource_panel)
+	_place_control(resource_panel, 0.0, 0.55, 1.0, 0.77)
 	if selected_instant_spell_hand_index >= 0:
 		var confirm_spell := Button.new()
 		confirm_spell.text = "确认施放"
-		confirm_spell.custom_minimum_size.y = 46
+		confirm_spell.accessibility_name = confirm_spell.text
 		confirm_spell.pressed.connect(_confirm_instant_spell)
 		right_bar.add_child(confirm_spell)
+		_register_battle_focus(confirm_spell, "confirm_spell")
+		_place_control(confirm_spell, 0.0, 0.80, 1.0, 0.89)
 	if _has_active_selection():
 		var cancel := Button.new()
 		cancel.text = "取消选择（Esc）"
-		cancel.custom_minimum_size.y = 42
+		cancel.accessibility_name = "取消当前选择"
 		cancel.pressed.connect(_cancel_selection)
 		right_bar.add_child(cancel)
+		_register_battle_focus(cancel, "cancel")
+		_place_control(cancel, 0.0, 0.91, 1.0, 1.0)
+	call_deferred("_restore_battle_focus")
 	call_deferred("_animate_pending_draws")
 
 func _configure_card_button(button: Button, card: Dictionary, hero_id: String, card_size: Vector2) -> void:
 	button.text = ""
+	button.accessibility_name = String(card.name)
+	button.accessibility_description = _card_text(card)
 	button.custom_minimum_size = card_size
 	button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -643,6 +1081,10 @@ func _configure_card_button(button: Button, card: Dictionary, hero_id: String, c
 	button.add_theme_stylebox_override("pressed", pressed_style)
 	button.add_theme_stylebox_override("hover_pressed", pressed_style.duplicate())
 	button.add_theme_stylebox_override("disabled", disabled_style)
+	var focus_style := hover_style.duplicate()
+	focus_style.border_color = Color("#fff2a8")
+	focus_style.set_border_width_all(5)
+	button.add_theme_stylebox_override("focus", focus_style)
 	var art_panel := PanelContainer.new()
 	art_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	art_panel.add_theme_stylebox_override("panel", _panel_style(Color.BLACK, Color("#55515a"), 1, 2))
@@ -666,7 +1108,7 @@ func _configure_card_button(button: Button, card: Dictionary, hero_id: String, c
 	title.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
 	title.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
 	title.add_theme_color_override("font_color", Color("#231f1b"))
-	title.add_theme_font_size_override("font_size", maxi(10, int(card_size.x * 0.09)))
+	title.add_theme_font_size_override("font_size", maxi(11, int(card_size.x * 0.10)))
 	title.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	button.add_child(title)
 	_place_control(title, 0.10, 0.49, 0.90, 0.60)
@@ -677,9 +1119,9 @@ func _configure_card_button(button: Button, card: Dictionary, hero_id: String, c
 	body.vertical_alignment = VERTICAL_ALIGNMENT_TOP
 	body.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	body.add_theme_color_override("font_color", Color("#342e28"))
-	var body_font_size := maxi(7, int(card_size.x * 0.06))
+	var body_font_size := maxi(9, int(card_size.x * 0.075))
 	if body_text.length() > 26:
-		body_font_size = maxi(6, body_font_size - 1)
+		body_font_size = maxi(8, body_font_size - 1)
 	body.add_theme_font_size_override("font_size", body_font_size)
 	body.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	button.add_child(body)
@@ -700,8 +1142,26 @@ func _configure_card_button(button: Button, card: Dictionary, hero_id: String, c
 		button.add_child(health_badge)
 		_place_control(health_badge, 0.74, 0.80, 0.98, 0.97)
 
+func _add_unavailable_badge(button: Button, reason: String) -> void:
+	var badge := PanelContainer.new()
+	badge.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	badge.z_index = 8
+	badge.add_theme_stylebox_override("panel", _panel_style(Color("#321719ee"), Color("#e17a75"), 2, 6))
+	var label := Label.new()
+	label.text = reason
+	label.horizontal_alignment = HORIZONTAL_ALIGNMENT_CENTER
+	label.vertical_alignment = VERTICAL_ALIGNMENT_CENTER
+	label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	label.add_theme_font_size_override("font_size", 9)
+	label.add_theme_color_override("font_color", Color("#ffe2dd"))
+	badge.add_child(label)
+	button.add_child(badge)
+	_place_control(badge, 0.05, 0.30, 0.95, 0.48)
+
 func _configure_board_minion(button: Button, unit: Dictionary, hero_id: String, minion_width: float = BOARD_MINION_WIDTH) -> void:
 	button.text = ""
+	button.accessibility_name = String(unit.name)
+	button.accessibility_description = "%d攻击，%d生命。%s" % [unit.attack, unit.health, "可以攻击" if bool(unit.can_attack) else "本回合不能攻击"]
 	button.custom_minimum_size = Vector2(minion_width, BOARD_MINION_HEIGHT)
 	button.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
 	button.size_flags_vertical = Control.SIZE_SHRINK_CENTER
@@ -722,6 +1182,10 @@ func _configure_board_minion(button: Button, unit: Dictionary, hero_id: String, 
 	button.add_theme_stylebox_override("hover", minion_hover)
 	button.add_theme_stylebox_override("pressed", minion_pressed)
 	button.add_theme_stylebox_override("hover_pressed", minion_pressed.duplicate())
+	var minion_focus := minion_hover.duplicate()
+	minion_focus.border_color = Color("#fff2a8")
+	minion_focus.set_border_width_all(6)
+	button.add_theme_stylebox_override("focus", minion_focus)
 	var art_panel := PanelContainer.new()
 	art_panel.mouse_filter = Control.MOUSE_FILTER_IGNORE
 	art_panel.add_theme_stylebox_override("panel", _panel_style(Color.BLACK, Color("#55515a"), 1, 8))
@@ -800,6 +1264,22 @@ func _place_control(control: Control, left: float, top: float, right: float, bot
 	control.offset_right = 0
 	control.offset_bottom = 0
 
+func _register_battle_focus(control: Control, key: String) -> void:
+	control.set_meta("battle_focus_key", key)
+	battle_focus_controls[key] = control
+
+func _remember_battle_focus() -> void:
+	var focus_owner := get_viewport().gui_get_focus_owner()
+	if focus_owner != null and focus_owner.has_meta("battle_focus_key"):
+		battle_focus_key = String(focus_owner.get_meta("battle_focus_key"))
+
+func _restore_battle_focus() -> void:
+	var target: Control = battle_focus_controls.get(battle_focus_key)
+	if target == null or not is_instance_valid(target) or not target.is_visible_in_tree() or target.focus_mode == Control.FOCUS_NONE or (target is BaseButton and (target as BaseButton).disabled):
+		target = battle_focus_controls.get("end_turn")
+	if target != null and is_instance_valid(target) and target.is_visible_in_tree() and target.focus_mode != Control.FOCUS_NONE:
+		target.grab_focus()
+
 func _panel_style(background: Color, border: Color, width: int, radius: int) -> StyleBoxFlat:
 	var style := StyleBoxFlat.new()
 	style.bg_color = background
@@ -820,6 +1300,8 @@ func _make_hero_panel(side_index: int) -> PanelContainer:
 	row.add_theme_constant_override("separation", 8)
 	panel.add_child(row)
 	var portrait := Button.new()
+	portrait.accessibility_name = "%s英雄" % side.hero.name
+	portrait.accessibility_description = "%d生命。选择该英雄为目标。" % side.health
 	portrait.icon = load(String(side.hero.portrait))
 	portrait.expand_icon = true
 	portrait.custom_minimum_size = Vector2(88, 100)
@@ -832,6 +1314,7 @@ func _make_hero_panel(side_index: int) -> PanelContainer:
 	else:
 		portrait.pressed.connect(_target_enemy_hero)
 	hero_anchors[side_index] = portrait
+	_register_battle_focus(portrait, "hero:%d" % side_index)
 	if _is_hero_target_valid(side_index):
 		var hero_target_style := _panel_style(Color("#16302288"), Color("#8dffad"), 5, 10)
 		portrait.add_theme_stylebox_override("normal", hero_target_style)
@@ -856,8 +1339,10 @@ func _make_hero_panel(side_index: int) -> PanelContainer:
 	info.add_child(health_label)
 	var power := Button.new()
 	power.text = "英雄技能（1费）\n%s\n%s" % [side.hero.power_name, side.hero.power_text]
-	power.custom_minimum_size = Vector2(0, 52)
-	power.add_theme_font_size_override("font_size", 11)
+	power.accessibility_name = "%s英雄技能：%s" % [side.hero.name, side.hero.power_name]
+	power.accessibility_description = "消耗1费用。%s" % side.hero.power_text
+	power.custom_minimum_size = Vector2(0, 60)
+	power.add_theme_font_size_override("font_size", 12)
 	power.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	power.tooltip_text = "%s：%s" % [side.hero.power_name, side.hero.power_text]
 	power.add_theme_color_override("font_disabled_color", Color("#ddd6ca"))
@@ -869,6 +1354,7 @@ func _make_hero_panel(side_index: int) -> PanelContainer:
 		power.toggle_mode = true
 		power.button_pressed = power_targeting
 		power.pressed.connect(_begin_power_targeting)
+		_register_battle_focus(power, "hero_power")
 	else:
 		power.disabled = true
 	info.add_child(power)
@@ -1031,11 +1517,13 @@ func _make_board_minion_button(side_index: int, index: int, minion_width: float 
 	else:
 		button.pressed.connect(_click_enemy_unit.bind(index))
 	board_anchors["%d:%d" % [side_index, index]] = button
+	_register_battle_focus(button, "board:%d:%d" % [side_index, index])
 	return button
 
 func _make_placement_slot(board_index: int, expanded: bool, slot_width: float) -> Button:
 	var slot := Button.new()
 	slot.text = "＋ 放置于此" if expanded or slot_width >= 100.0 else "＋"
+	slot.accessibility_name = "将随从放在第%d个位置" % (board_index + 1)
 	slot.tooltip_text = "将选中的随从放在第%d个位置" % (board_index + 1)
 	slot.custom_minimum_size = Vector2(slot_width, BOARD_MINION_HEIGHT)
 	slot.size_flags_horizontal = Control.SIZE_SHRINK_CENTER
@@ -1047,6 +1535,7 @@ func _make_placement_slot(board_index: int, expanded: bool, slot_width: float) -
 	slot.add_theme_stylebox_override("hover", hover_style)
 	slot.add_theme_stylebox_override("pressed", hover_style.duplicate())
 	slot.pressed.connect(_place_selected_minion.bind(board_index))
+	_register_battle_focus(slot, "placement:%d" % board_index)
 	return slot
 
 func _place_selected_minion(board_index: int) -> void:
@@ -1171,7 +1660,7 @@ func _selection_instruction() -> String:
 	if end_turn_armed:
 		return "再次点击结束回合进行确认，或取消返回操作"
 	if selected_instant_spell_hand_index >= 0:
-		return "已选择无目标法术，请确认施放或取消"
+		return "已选择无目标法术：再次点击该牌或点击右侧按钮确认施放"
 	if selected_minion_hand_index >= 0:
 		return "已选择随从，请点击战场上的放置位置"
 	if selected_spell_hand_index >= 0:
@@ -1201,7 +1690,10 @@ func _play_card(hand_index: int) -> void:
 	if _player_input_locked():
 		return
 	end_turn_armed = false
-	if selected_spell_hand_index == hand_index or selected_minion_hand_index == hand_index or selected_instant_spell_hand_index == hand_index:
+	if selected_instant_spell_hand_index == hand_index:
+		_confirm_instant_spell()
+		return
+	if selected_spell_hand_index == hand_index or selected_minion_hand_index == hand_index:
 		_cancel_selection()
 		return
 	_clear_targeting_state()
@@ -1421,10 +1913,10 @@ func _show_result() -> void:
 	box.add_child(summary_panel)
 	summary_scroll.set_deferred("scroll_vertical", 1000000)
 	var retry := Button.new()
-	retry.text = "重新选择10张牌"
+	retry.text = "返回测试配置" if test_mode_enabled else "重新选择20张牌"
 	retry.custom_minimum_size.y = 48
 	retry.size_flags_vertical = Control.SIZE_SHRINK_CENTER
-	retry.pressed.connect(_show_deck_builder)
+	retry.pressed.connect(_show_battle_test_setup if test_mode_enabled else _show_deck_builder)
 	box.add_child(retry)
 	var heroes := Button.new()
 	heroes.text = "更换角色"

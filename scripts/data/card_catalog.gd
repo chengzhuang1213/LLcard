@@ -1,22 +1,25 @@
 class_name CardCatalog
 extends RefCounted
 
+const DECK_SIZE := 20
+const MAX_COPIES_PER_CARD := 2
+
 const MINION_CARDS: Array[Dictionary] = [
 	{"id": "stage_helper", "type": "minion", "name": "舞台助理", "cost": 1, "attack": 1, "health": 2},
 	{"id": "eager_rookie", "type": "minion", "name": "热情新人", "cost": 1, "attack": 2, "health": 1},
 	{"id": "practice_guard", "type": "minion", "name": "练习守卫", "cost": 1, "attack": 0, "health": 3},
-	{"id": "reckless_lead", "type": "minion", "name": "冒进领舞", "cost": 1, "attack": 3, "health": 1},
+	{"id": "reckless_lead", "type": "minion", "name": "冒进领舞", "cost": 1, "attack": 2, "health": 1},
 	{"id": "steady_performer", "type": "minion", "name": "稳健表演者", "cost": 2, "attack": 2, "health": 3},
 	{"id": "sharp_dancer", "type": "minion", "name": "利落舞者", "cost": 2, "attack": 3, "health": 2},
-	{"id": "spotlight_striker", "type": "minion", "name": "聚光突击手", "cost": 2, "attack": 4, "health": 2},
+	{"id": "spotlight_striker", "type": "minion", "name": "聚光突击手", "cost": 2, "attack": 4, "health": 1},
 	{"id": "backstage_keeper", "type": "minion", "name": "后台守护者", "cost": 2, "attack": 1, "health": 4},
 	{"id": "center_ace", "type": "minion", "name": "中心王牌", "cost": 3, "attack": 5, "health": 3},
-	{"id": "ensemble_anchor", "type": "minion", "name": "合演支柱", "cost": 3, "attack": 3, "health": 4},
+	{"id": "ensemble_anchor", "type": "minion", "name": "合演支柱", "cost": 3, "attack": 3, "health": 5},
 	{"id": "balanced_star", "type": "minion", "name": "全能之星", "cost": 3, "attack": 4, "health": 4},
-	{"id": "grand_challenger", "type": "minion", "name": "华丽挑战者", "cost": 4, "attack": 6, "health": 5},
-	{"id": "unyielding_senior", "type": "minion", "name": "不屈前辈", "cost": 4, "attack": 5, "health": 6},
-	{"id": "festival_headliner", "type": "minion", "name": "庆典主角", "cost": 5, "attack": 7, "health": 7},
-	{"id": "arena_guardian", "type": "minion", "name": "会场守护者", "cost": 6, "attack": 7, "health": 8},
+	{"id": "grand_challenger", "type": "minion", "name": "华丽挑战者", "cost": 4, "attack": 6, "health": 4},
+	{"id": "unyielding_senior", "type": "minion", "name": "不屈前辈", "cost": 4, "attack": 4, "health": 6},
+	{"id": "festival_headliner", "type": "minion", "name": "庆典主角", "cost": 5, "attack": 6, "health": 6},
+	{"id": "arena_guardian", "type": "minion", "name": "会场守护者", "cost": 6, "attack": 6, "health": 8},
 	{"id": "legendary_finale", "type": "minion", "name": "传奇终演者", "cost": 7, "attack": 8, "health": 8},
 ]
 
@@ -59,6 +62,45 @@ const CLASS_CARDS: Array[Dictionary] = [
 
 const CARDS: Array[Dictionary] = MINION_CARDS + SPELL_CARDS + CLASS_CARDS
 
+const RECOMMENDED_DECKS := {
+	"eli": [
+		"stage_helper", "stage_helper",
+		"eager_rookie", "eager_rookie",
+		"steady_performer", "steady_performer",
+		"sharp_dancer", "sharp_dancer",
+		"discipline_committee", "discipline_committee",
+		"perfect_conductor", "perfect_conductor",
+		"balanced_star", "balanced_star",
+		"lead_performer", "festival_headliner",
+		"strict_training", "strict_training",
+		"perfect_formation", "ace_coaching",
+	],
+	"yoshiko": [
+		"eager_rookie", "eager_rookie",
+		"reckless_lead", "reckless_lead",
+		"spotlight_striker", "spotlight_striker",
+		"little_demon_familiar", "little_demon_familiar",
+		"black_feather_mage", "black_feather_mage",
+		"center_ace", "fallen_finale",
+		"black_feather_pact", "black_feather_pact",
+		"fallen_spark", "fallen_spark",
+		"sacrificial_curse", "sacrificial_curse",
+		"dark_burst", "end_magic",
+	],
+	"kotori": [
+		"steady_performer", "steady_performer",
+		"backstage_keeper", "backstage_keeper",
+		"ensemble_anchor", "ensemble_anchor",
+		"caring_accompanist", "caring_accompanist",
+		"gentle_center", "gentle_center",
+		"healing_lead", "healing_lead",
+		"healing_melody", "healing_melody",
+		"regroup", "short_rest",
+		"mutual_support", "mutual_support",
+		"healing_rain", "healing_rain",
+	],
+}
+
 static func all_cards() -> Array[Dictionary]:
 	var result: Array[Dictionary] = []
 	for card: Dictionary in CARDS:
@@ -97,17 +139,24 @@ static func get_card(card_id: String) -> Dictionary:
 			return card.duplicate(true)
 	return {}
 
+static func recommended_deck(hero_id: String) -> Array[String]:
+	var result: Array[String] = []
+	var source: Array = RECOMMENDED_DECKS.get(hero_id, [])
+	for card_id: String in source:
+		result.append(card_id)
+	return result
+
 static func validate_selection(card_ids: Array[String], hero_id: String = "") -> String:
-	if card_ids.size() != 10:
-		return "测试牌组必须恰好选择10张牌"
-	var unique: Dictionary = {}
+	if card_ids.size() != DECK_SIZE:
+		return "测试牌组必须恰好选择%d张牌" % DECK_SIZE
+	var copy_counts: Dictionary = {}
 	for card_id: String in card_ids:
 		var card := get_card(card_id)
 		if card.is_empty():
 			return "牌组包含未知卡牌"
 		if card.has("class_id") and card.class_id != hero_id:
 			return "牌组包含其他角色的职业卡"
-		if unique.has(card_id):
-			return "基础测试牌不能重复选择"
-		unique[card_id] = true
+		copy_counts[card_id] = int(copy_counts.get(card_id, 0)) + 1
+		if int(copy_counts[card_id]) > MAX_COPIES_PER_CARD:
+			return "同名牌最多只能选择%d张" % MAX_COPIES_PER_CARD
 	return ""

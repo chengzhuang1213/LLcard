@@ -5,10 +5,13 @@ var failures: Array[String] = []
 func _init() -> void:
 	_check_card_catalog()
 	_check_deck_validation()
+	_check_recommended_decks()
 	_check_class_cards()
 	_check_count_conversion()
 	_check_death_count()
 	_check_spell_cards()
+	_check_all_card_interactions()
+	_check_all_hero_power_interactions()
 	_check_draw_events()
 	_check_mulligan_duplicate_indices()
 	_check_mana_cap()
@@ -18,6 +21,14 @@ func _init() -> void:
 	_check_minion_placement()
 	_check_combat_resolution()
 	_check_staged_ai_turn()
+	_check_class_mulligans()
+	_check_class_ai_sequences()
+	_check_full_hand_draw_and_bounce()
+	_check_simultaneous_self_damage_death()
+	_check_simultaneous_area_clear()
+	_check_full_board_rejects_summon()
+	_check_invalid_target_preserves_resources()
+	_check_duplicate_mulligan_integrity()
 	_check_full_simulation()
 	_check_all_class_simulations()
 	if failures.is_empty():
@@ -49,22 +60,33 @@ func _check_card_catalog() -> void:
 				class_minions += 1
 		_expect(class_spells == 5, "%s必须恰好拥有5张职业法术" % hero_id)
 		_expect(class_minions == 3, "%s必须恰好拥有3张职业随从" % hero_id)
-	var expected := [[1, 1, 2], [1, 2, 1], [1, 0, 3], [1, 3, 1], [2, 2, 3], [2, 3, 2], [2, 4, 2], [2, 1, 4], [3, 5, 3], [3, 3, 4], [3, 4, 4], [4, 6, 5], [4, 5, 6], [5, 7, 7], [6, 7, 8], [7, 8, 8]]
+	var expected := [[1, 1, 2], [1, 2, 1], [1, 0, 3], [1, 2, 1], [2, 2, 3], [2, 3, 2], [2, 4, 1], [2, 1, 4], [3, 5, 3], [3, 3, 5], [3, 4, 4], [4, 6, 4], [4, 4, 6], [5, 6, 6], [6, 6, 8], [7, 8, 8]]
 	for index in expected.size():
 		_expect(cards[index].cost == expected[index][0] and cards[index].attack == expected[index][1] and cards[index].health == expected[index][2], "第%d张基础牌数值错误" % (index + 1))
+		_expect(cards[index].attack + cards[index].health == [3, 5, 8, 10, 12, 14, 16][cards[index].cost - 1], "第%d张基础白板必须严格符合费用身材预算" % (index + 1))
 
 func _check_deck_validation() -> void:
 	var ids: Array[String] = []
 	for index in 10:
 		ids.append(CardCatalog.MINION_CARDS[index].id)
-	_expect(CardCatalog.validate_selection(ids).is_empty(), "10张不同基础牌应构成合法测试牌组")
+		ids.append(CardCatalog.MINION_CARDS[index].id)
+	_expect(CardCatalog.validate_selection(ids).is_empty(), "10种基础牌各2张应构成合法的20张测试牌组")
 	ids.pop_back()
-	_expect(not CardCatalog.validate_selection(ids).is_empty(), "9张牌不能开始测试")
+	_expect(not CardCatalog.validate_selection(ids).is_empty(), "19张牌不能开始测试")
+	ids.append(ids[0])
+	_expect(not CardCatalog.validate_selection(ids).is_empty(), "同名牌超过2张不能开始测试")
+
+func _check_recommended_decks() -> void:
+	for hero_id in ["eli", "yoshiko", "kotori"]:
+		var deck := CardCatalog.recommended_deck(hero_id)
+		_expect(deck.size() == CardCatalog.DECK_SIZE, "%s的AI推荐牌组必须恰好为20张" % hero_id)
+		_expect(CardCatalog.validate_selection(deck, hero_id).is_empty(), "%s的AI推荐牌组必须符合构筑规则" % hero_id)
+	_expect(CardCatalog.recommended_deck("eli").has("perfect_conductor"), "绘里推荐牌组应包含铺场强化核心")
+	_expect(CardCatalog.recommended_deck("yoshiko").has("black_feather_mage"), "善子推荐牌组应包含法术联动核心")
+	_expect(CardCatalog.recommended_deck("kotori").has("healing_lead"), "小鸟推荐牌组应包含治疗成长核心")
 
 func _check_draw_events() -> void:
-	var ids: Array[String] = []
-	for index in 10:
-		ids.append(CardCatalog.MINION_CARDS[index].id)
+	var ids := CardCatalog.recommended_deck("eli")
 	var game := GameSession.new()
 	game.setup("eli", "yoshiko", ids, 42)
 	var events_before_turn := game.draw_events.size()
@@ -75,11 +97,10 @@ func _check_draw_events() -> void:
 	_expect(int(event.side) == game.first_side, "抽牌表现事件应记录实际抽牌方")
 
 func _check_mulligan_duplicate_indices() -> void:
-	var ids: Array[String] = []
-	for index in 10:
-		ids.append(CardCatalog.MINION_CARDS[index].id)
 	var game := GameSession.new()
-	game.setup("eli", "yoshiko", ids, 42)
+	game.setup("eli", "yoshiko", CardCatalog.recommended_deck("eli"), 42)
+	game.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("stage_helper"), CardCatalog.get_card("eager_rookie"), CardCatalog.get_card("steady_performer"), CardCatalog.get_card("sharp_dancer")]
+	game.sides[GameSession.PLAYER].deck = [CardCatalog.get_card("balanced_star"), CardCatalog.get_card("lead_performer")]
 	var original_kept_ids: Array[String] = []
 	for index in range(1, game.sides[GameSession.PLAYER].hand.size()):
 		original_kept_ids.append(String(game.sides[GameSession.PLAYER].hand[index].id))
@@ -94,9 +115,12 @@ func _check_class_cards() -> void:
 	var ids: Array[String] = []
 	for index in 9:
 		ids.append(CardCatalog.MINION_CARDS[index].id)
+		ids.append(CardCatalog.MINION_CARDS[index].id)
+	ids.append("healing_melody")
 	ids.append("healing_melody")
 	_expect(not CardCatalog.validate_selection(ids, "eli").is_empty(), "绘里牌组不能加入小鸟职业牌")
-	ids[9] = "strict_training"
+	ids[18] = "strict_training"
+	ids[19] = "strict_training"
 	_expect(CardCatalog.validate_selection(ids, "eli").is_empty(), "绘里牌组应允许加入绘里职业牌")
 	var game := _make_session()
 	game.phase = "battle"
@@ -127,14 +151,14 @@ func _check_class_cards() -> void:
 	yoshiko_game.sides[GameSession.AI].health = 30
 	yoshiko_game.play_spell(GameSession.PLAYER, 0)
 	_expect(yoshiko_side.health == 28 and yoshiko_game.sides[GameSession.AI].health == 28, "堕天火花与黑羽术士应分别造成1点英雄伤害")
-	yoshiko_side.board = [{"id": "reckless_lead", "name": "冒进领舞", "cost": 1, "attack": 3, "health": 1, "max_health": 1, "can_attack": false, "trigger": "", "trigger_amount": 0}]
+	yoshiko_side.board = [{"id": "reckless_lead", "name": "冒进领舞", "cost": 1, "attack": 2, "health": 1, "max_health": 1, "can_attack": false, "trigger": "", "trigger_amount": 0}]
 	yoshiko_side.hand = [CardCatalog.get_card("sacrificial_curse")]
 	yoshiko_side.mana = 7
 	yoshiko_side.crystals = 1
 	var enemy_health_before: int = yoshiko_game.sides[GameSession.AI].health
 	yoshiko_game.play_spell(GameSession.PLAYER, 0, GameSession.PLAYER, 0)
 	_expect(yoshiko_side.board.is_empty() and yoshiko_side.pending_stardust == 6, "献祭咒文应消灭己方随从并产生6点待结算星尘")
-	_expect(yoshiko_game.sides[GameSession.AI].health == enemy_health_before - 3, "献祭咒文应造成等同被献祭随从攻击力的英雄伤害")
+	_expect(yoshiko_game.sides[GameSession.AI].health == enemy_health_before - 2, "献祭咒文应造成等同被献祭随从攻击力的英雄伤害")
 	var kotori_game := _make_session_for("kotori", "eli")
 	kotori_game.phase = "battle"
 	kotori_game.current_side = GameSession.PLAYER
@@ -152,6 +176,14 @@ func _check_class_cards() -> void:
 	kotori_side.crystals = 2
 	kotori_game.play_spell(GameSession.PLAYER, 0)
 	_expect(kotori_side.health == 27 and kotori_side.board[0].health == 4, "治愈之雨应治疗英雄及所有友方随从3点")
+	kotori_side.board[0].health = 1
+	kotori_side.board[0].max_health = 5
+	kotori_side.hand = [CardCatalog.get_card("mutual_support")]
+	kotori_side.mana = 2
+	kotori_side.crystals = 1
+	_expect(bool(kotori_game.card_playability(GameSession.PLAYER, 0).playable), "互相扶持在费用和水晶足够时必须可用")
+	_expect(kotori_game.play_spell(GameSession.PLAYER, 0), "互相扶持必须能够正常施放")
+	_expect(kotori_side.board[0].health == 3 and kotori_side.mana == 0 and kotori_side.crystals == 0, "互相扶持应治疗所有友方随从并正确消耗资源")
 	var eli_core_game := _make_session()
 	eli_core_game.phase = "battle"
 	eli_core_game.current_side = GameSession.PLAYER
@@ -186,9 +218,7 @@ func _make_session() -> GameSession:
 	return _make_session_for("eli", "yoshiko")
 
 func _make_session_for(player_hero_id: String, ai_hero_id: String) -> GameSession:
-	var ids: Array[String] = []
-	for index in 10:
-		ids.append(CardCatalog.MINION_CARDS[index].id)
+	var ids := CardCatalog.recommended_deck(player_hero_id)
 	var game := GameSession.new()
 	game.setup(player_hero_id, ai_hero_id, ids, 42)
 	game.confirm_player_mulligan([])
@@ -251,6 +281,114 @@ func _check_spell_cards() -> void:
 	var enemy_hand_before: int = enemy.hand.size()
 	game.play_spell(GameSession.PLAYER, 0, GameSession.AI, 0)
 	_expect(enemy.board.is_empty() and enemy.hand.size() == enemy_hand_before + 1, "强制退场应将随从移回拥有者手牌")
+
+func _check_all_card_interactions() -> void:
+	var tested_cards := 0
+	for card: Dictionary in CardCatalog.all_cards():
+		var hero_id := String(card.get("class_id", "eli"))
+		var opponent_id := "yoshiko" if hero_id == "eli" else "eli"
+		var game := _make_session_for(hero_id, opponent_id)
+		game.phase = "battle"
+		game.current_side = GameSession.PLAYER
+		var side: Dictionary = game.sides[GameSession.PLAYER]
+		var enemy: Dictionary = game.sides[GameSession.AI]
+		side.health = 20
+		side.mana = 7
+		side.mana_max = 7
+		side.crystals = 3
+		side.hand = [card]
+		side.board = [_damaged_test_unit("healing_lead", 4, 2, 8)]
+		enemy.board = [_test_unit("balanced_star", 4, 8)]
+		var mana_before := int(side.mana)
+		var crystals_before := int(side.crystals)
+		var played := false
+		if String(card.type) == "minion":
+			played = game.play_minion(GameSession.PLAYER, 0, 1)
+			_expect(played, "%s必须能够从手牌召唤" % card.name)
+			_expect(_board_has_card(side.board, String(card.id)), "%s召唤后必须进入指定战场位置" % card.name)
+		else:
+			var target := _valid_test_spell_target(card)
+			played = game.play_spell(GameSession.PLAYER, 0, int(target.side), int(target.index))
+			_expect(played, "%s必须能够使用合法目标施放" % card.name)
+			_expect(int(side.crystals) == crystals_before - int(card.crystal_cost), "%s必须正确消耗水晶" % card.name)
+		_expect(int(side.mana) == mana_before - int(card.cost), "%s必须正确消耗费用" % card.name)
+		_expect(int(side.stats.played_by_card.get(String(card.id), 0)) == 1, "%s成功使用后必须记录为已打出" % card.name)
+		tested_cards += 1
+		if String(card.type) == "spell" and String(card.target) != "none":
+			_check_invalid_spell_target_preserves_card(card, hero_id, opponent_id)
+	_expect(tested_cards == CardCatalog.all_cards().size(), "逐卡交互回归必须覆盖完整卡池")
+
+func _valid_test_spell_target(card: Dictionary) -> Dictionary:
+	match String(card.target):
+		"friendly_minion", "friendly_character":
+			return {"side": GameSession.PLAYER, "index": 0}
+		"friendly_hero":
+			return {"side": GameSession.PLAYER, "index": -1}
+		"any_minion":
+			return {"side": GameSession.AI, "index": 0}
+	return {"side": -1, "index": -1}
+
+func _check_invalid_spell_target_preserves_card(card: Dictionary, hero_id: String, opponent_id: String) -> void:
+	var game := _make_session_for(hero_id, opponent_id)
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.mana = 7
+	side.crystals = 3
+	side.hand = [card]
+	side.board = [_damaged_test_unit("healing_lead", 4, 2, 8)]
+	game.sides[GameSession.AI].board = [_test_unit("balanced_star", 4, 8)]
+	var mana_before := int(side.mana)
+	var crystals_before := int(side.crystals)
+	var invalid_side := GameSession.AI
+	var invalid_index := 99
+	if String(card.target) == "any_minion":
+		invalid_side = GameSession.AI
+		invalid_index = 99
+	_expect(not game.play_spell(GameSession.PLAYER, 0, invalid_side, invalid_index), "%s必须拒绝非法目标" % card.name)
+	_expect(int(side.mana) == mana_before and int(side.crystals) == crystals_before and side.hand.size() == 1, "%s目标非法时不能消耗任何资源" % card.name)
+
+func _check_all_hero_power_interactions() -> void:
+	for hero_id in ["eli", "yoshiko", "kotori"]:
+		var opponent_id := "yoshiko" if hero_id == "eli" else "eli"
+		var game := _make_session_for(hero_id, opponent_id)
+		game.phase = "battle"
+		game.current_side = GameSession.PLAYER
+		var side: Dictionary = game.sides[GameSession.PLAYER]
+		side.health = 20
+		side.mana = 1
+		side.board = [_damaged_test_unit("healing_lead", 4, 2, 8)]
+		game.sides[GameSession.AI].board = [_test_unit("balanced_star", 4, 4)]
+		var target_side := GameSession.PLAYER
+		var target_index := 0
+		if hero_id == "yoshiko":
+			target_side = GameSession.AI
+		_expect(game.use_hero_power(GameSession.PLAYER, target_side, target_index), "%s英雄技能必须能对合法目标使用" % hero_id)
+		_expect(int(side.mana) == 0 and bool(side.power_used), "%s英雄技能必须消耗1费用且每回合限用一次" % hero_id)
+		var invalid_game := _make_session_for(hero_id, opponent_id)
+		invalid_game.phase = "battle"
+		invalid_game.current_side = GameSession.PLAYER
+		var invalid_side: Dictionary = invalid_game.sides[GameSession.PLAYER]
+		invalid_side.mana = 1
+		invalid_side.board = [_test_unit("steady_performer", 2, 3)]
+		invalid_game.sides[GameSession.AI].board = [_test_unit("balanced_star", 4, 4)]
+		var invalid_target_side := GameSession.AI if hero_id != "yoshiko" else GameSession.PLAYER
+		var invalid_target_index := 99
+		_expect(not invalid_game.use_hero_power(GameSession.PLAYER, invalid_target_side, invalid_target_index), "%s英雄技能必须拒绝非法目标" % hero_id)
+		_expect(int(invalid_side.mana) == 1 and not bool(invalid_side.power_used), "%s英雄技能目标非法时不能消耗费用" % hero_id)
+
+func _board_has_card(board: Array, card_id: String) -> bool:
+	for unit: Dictionary in board:
+		if String(unit.id) == card_id:
+			return true
+	return false
+
+func _damaged_test_unit(card_id: String, attack: int, health: int, max_health: int) -> Dictionary:
+	var unit := _test_unit(card_id, attack, health)
+	unit.max_health = max_health
+	unit.trigger = String(CardCatalog.get_card(card_id).get("trigger", ""))
+	unit.trigger_amount = int(CardCatalog.get_card(card_id).get("trigger_amount", 0))
+	return unit
 
 func _check_mana_cap() -> void:
 	var game := _make_session()
@@ -395,6 +533,138 @@ func _check_staged_ai_turn() -> void:
 	_expect(attack_has_animation_metadata, "AI攻击动作必须携带攻击者与目标位置信息")
 	_expect(steps >= 3, "AI回合不能在单个步骤中一次性结算")
 	_expect("召唤" in " ".join(action_texts) and "结束回合" in " ".join(action_texts), "AI动作说明必须包含主要动作而不是只显示最后一个附带效果")
+
+func _check_class_mulligans() -> void:
+	var eli := _make_session_for("eli", "yoshiko")
+	eli.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("perfect_conductor"), CardCatalog.get_card("stage_helper"), CardCatalog.get_card("ace_coaching"), CardCatalog.get_card("balanced_star")]
+	_expect(eli.recommended_mulligan_indices(GameSession.PLAYER) == [2, 3], "绘里起手应保留低费铺场组件")
+	var yoshiko := _make_session_for("yoshiko", "eli")
+	yoshiko.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("black_feather_mage"), CardCatalog.get_card("eager_rookie"), CardCatalog.get_card("fallen_spark"), CardCatalog.get_card("fallen_finale")]
+	_expect(yoshiko.recommended_mulligan_indices(GameSession.PLAYER) == [2, 3], "善子有低费随从时应保留黑羽术士并换走法术和高费牌")
+	var kotori := _make_session_for("kotori", "eli")
+	kotori.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("healing_lead"), CardCatalog.get_card("healing_melody"), CardCatalog.get_card("steady_performer"), CardCatalog.get_card("gentle_center")]
+	_expect(kotori.recommended_mulligan_indices(GameSession.PLAYER) == [1, 3], "小鸟起手应保留治愈系领唱和低费站场随从")
+
+func _check_class_ai_sequences() -> void:
+	var eli := _make_session_for("eli", "yoshiko")
+	_prepare_ai_turn(eli, "eli", 5, 0, ["perfect_conductor", "stage_helper", "steady_performer"])
+	eli.auto_play_current_side()
+	_expect(int(eli.sides[GameSession.PLAYER].stats.core_combo_count) == 2, "绘里AI应先打出完美指挥并连续强化低费随从")
+	var yoshiko := _make_session_for("yoshiko", "eli")
+	_prepare_ai_turn(yoshiko, "yoshiko", 5, 1, ["black_feather_mage", "fallen_spark"])
+	var enemy_health_before := int(yoshiko.sides[GameSession.AI].health)
+	yoshiko.auto_play_current_side()
+	_expect(int(yoshiko.sides[GameSession.AI].health) == enemy_health_before - 2, "善子AI应先下黑羽术士再施放堕天火花")
+	_expect(int(yoshiko.sides[GameSession.PLAYER].stats.core_combo_count) == 1, "善子法术联动应记录核心组合成功")
+	var kotori := _make_session_for("kotori", "eli")
+	_prepare_ai_turn(kotori, "kotori", 4, 1, ["healing_lead", "healing_melody"])
+	kotori.auto_play_current_side()
+	_expect(not kotori.sides[GameSession.PLAYER].board.is_empty() and int(kotori.sides[GameSession.PLAYER].board[0].attack) == 5, "小鸟AI应先建立治愈系领唱再进行治疗")
+	_expect(int(kotori.sides[GameSession.PLAYER].stats.core_combo_count) >= 1, "小鸟治疗成长应记录核心组合成功")
+
+func _prepare_ai_turn(game: GameSession, hero_id: String, mana: int, crystals: int, card_ids: Array[String]) -> void:
+	game.phase = "battle"
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.hero = HeroCatalog.get_hero(hero_id)
+	side.mana = mana
+	side.mana_max = mana
+	side.crystals = crystals
+	side.board.clear()
+	side.hand.clear()
+	for card_id: String in card_ids:
+		side.hand.append(CardCatalog.get_card(card_id))
+	game.sides[GameSession.AI].board.clear()
+
+func _check_full_hand_draw_and_bounce() -> void:
+	var draw_game := _make_session()
+	var draw_side: Dictionary = draw_game.sides[GameSession.PLAYER]
+	draw_side.hand.clear()
+	for index in GameSession.MAX_HAND:
+		draw_side.hand.append(CardCatalog.get_card("stage_helper"))
+	draw_side.deck = [CardCatalog.get_card("balanced_star")]
+	draw_game._draw_card(GameSession.PLAYER)
+	_expect(draw_side.hand.size() == GameSession.MAX_HAND and draw_side.deck.is_empty(), "满手牌抽牌应烧毁抽到的牌且不超过手牌上限")
+	var bounce_game := _make_session()
+	bounce_game.current_side = GameSession.PLAYER
+	var caster: Dictionary = bounce_game.sides[GameSession.PLAYER]
+	var owner: Dictionary = bounce_game.sides[GameSession.AI]
+	caster.hand = [CardCatalog.get_card("forced_exit")]
+	caster.mana = 7
+	caster.crystals = 1
+	owner.hand.clear()
+	for index in GameSession.MAX_HAND:
+		owner.hand.append(CardCatalog.get_card("stage_helper"))
+	owner.board = [_test_unit("balanced_star", 4, 4)]
+	_expect(bounce_game.play_spell(GameSession.PLAYER, 0, GameSession.AI, 0), "满手牌时仍应允许合法回手法术结算")
+	_expect(owner.hand.size() == GameSession.MAX_HAND and owner.board.is_empty(), "满手牌回手的随从应被丢弃")
+
+func _check_simultaneous_self_damage_death() -> void:
+	var game := _make_session_for("yoshiko", "eli")
+	game.current_side = GameSession.PLAYER
+	game.sides[GameSession.PLAYER].health = 1
+	game.sides[GameSession.AI].health = 1
+	game.sides[GameSession.PLAYER].mana = 1
+	game.sides[GameSession.PLAYER].crystals = 1
+	game.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("fallen_spark")]
+	game.play_spell(GameSession.PLAYER, 0)
+	_expect(game.winner == -1, "自伤法术同时击杀双方英雄时应判定平局")
+	_expect(int(game.sides[GameSession.PLAYER].stats.self_damage_deaths) == 1, "自伤导致的己方英雄死亡必须被统计")
+
+func _check_simultaneous_area_clear() -> void:
+	var game := _make_session()
+	game.current_side = GameSession.PLAYER
+	game.sides[GameSession.PLAYER].mana = 4
+	game.sides[GameSession.PLAYER].crystals = 2
+	game.sides[GameSession.PLAYER].hand = [CardCatalog.get_card("curtain_call_aftershock")]
+	game.sides[GameSession.PLAYER].board = [_test_unit("stage_helper", 1, 2)]
+	game.sides[GameSession.AI].board = [_test_unit("steady_performer", 2, 2)]
+	game.play_spell(GameSession.PLAYER, 0)
+	_expect(game.sides[GameSession.PLAYER].board.is_empty() and game.sides[GameSession.AI].board.is_empty(), "群体伤害应同时清理双方死亡随从")
+	_expect(int(game.sides[GameSession.PLAYER].pending_stardust) == 6 and int(game.sides[GameSession.AI].pending_stardust) == 6, "同时清场应分别为双方记录死亡星尘")
+
+func _check_full_board_rejects_summon() -> void:
+	var game := _make_session()
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.mana = 7
+	side.hand = [CardCatalog.get_card("stage_helper")]
+	side.board.clear()
+	for index in GameSession.MAX_BOARD:
+		side.board.append(_test_unit("steady_performer", 2, 3))
+	_expect(not game.play_minion(GameSession.PLAYER, 0), "满场时不能继续召唤随从")
+	_expect(int(side.mana) == 7 and side.hand.size() == 1, "满场召唤失败时不能消耗费用或手牌")
+
+func _check_invalid_target_preserves_resources() -> void:
+	var game := _make_session()
+	game.current_side = GameSession.PLAYER
+	var side: Dictionary = game.sides[GameSession.PLAYER]
+	side.mana = 7
+	side.crystals = 1
+	side.hand = [CardCatalog.get_card("precise_beat")]
+	game.sides[GameSession.AI].board.clear()
+	_expect(not game.play_spell(GameSession.PLAYER, 0, GameSession.AI, 0), "没有合法目标时法术不能结算")
+	_expect(int(side.mana) == 7 and int(side.crystals) == 1 and side.hand.size() == 1, "无合法目标时不能消耗费用、水晶或手牌")
+
+func _check_duplicate_mulligan_integrity() -> void:
+	var game := GameSession.new()
+	game.setup("eli", "yoshiko", CardCatalog.recommended_deck("eli"), 314159)
+	var before := _side_card_counts(game.sides[GameSession.PLAYER])
+	game._mulligan(GameSession.PLAYER, [0, 1])
+	var after := _side_card_counts(game.sides[GameSession.PLAYER])
+	_expect(before == after, "重复卡在换牌与洗牌后必须保持完整数量")
+	_expect(game.sides[GameSession.PLAYER].hand.size() == 4 and game.sides[GameSession.PLAYER].deck.size() == 16, "换牌后手牌和牌库数量必须保持不变")
+
+func _side_card_counts(side: Dictionary) -> Dictionary:
+	var counts := {}
+	for zone_name in ["hand", "deck"]:
+		for card: Dictionary in side[zone_name]:
+			counts[card.id] = int(counts.get(card.id, 0)) + 1
+	return counts
+
+func _test_unit(card_id: String, attack: int, health: int) -> Dictionary:
+	var card := CardCatalog.get_card(card_id)
+	return {"id": card_id, "name": card.name, "cost": card.cost, "attack": attack, "health": health, "max_health": health, "can_attack": false, "trigger": "", "trigger_amount": 0, "text": ""}
 
 func _check_full_simulation() -> void:
 	var game := _make_session()
